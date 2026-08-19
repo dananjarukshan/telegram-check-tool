@@ -119,7 +119,7 @@ def test_run_all_interruption_then_resume_completes_without_duplicates(
         _object_item(exact_key, reference_data, "etag-exact"),
         _object_item(similar_key, resized_data, "etag-similar"),
         {
-            "Key": "telegram-media/Other Channel/videos/message_303.mp4",
+            "Key": "telegram-media/Other Channel/files/message_303.txt",
             "Size": 50,
             "ETag": '"etag-video"',
             "LastModified": datetime(2026, 1, 2, tzinfo=timezone.utc),

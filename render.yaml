@@ -38,6 +38,16 @@ services:
         value: "10"
       - key: B2_INDEX_WORKERS
         value: "2"
+      - key: VIDEO_FRAME_INTERVAL_SEC
+        value: "0.5"
+      - key: VIDEO_WORKERS
+        value: "1"
+      - key: VIDEO_FRAME_PHASH_MAX
+        value: "6"
+      - key: VIDEO_MIN_ORDERED_FRAMES
+        value: "3"
+      - key: VIDEO_MIN_MATCH_RATIO
+        value: "0.6"
     disk:
       name: telegram-check-data
       mountPath: /var/data

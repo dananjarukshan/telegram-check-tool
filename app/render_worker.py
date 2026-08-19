@@ -15,7 +15,7 @@ from app.orchestrator import RunAllSummary, rotating_run_logger, run_all_pipelin
 
 
 RENDER_PERSISTENT_ROOT = Path("/var/data")
-TEMP_FILE_PATTERN = "b2_image_*"
+TEMP_FILE_PATTERNS = ("b2_image_*", "b2_video_*")
 
 
 class WorkerConfigurationError(ValueError):
@@ -72,19 +72,20 @@ def validate_worker_storage(
 
 
 def cleanup_stale_temporary_media(temp_dir: str | Path) -> tuple[int, int]:
-    """Remove only stale temporary files created by the B2 image indexer."""
+    """Remove only stale temporary files created by the B2 media indexers."""
     directory = Path(temp_dir)
     directory.mkdir(parents=True, exist_ok=True)
     removed = 0
     failures = 0
-    for path in directory.glob(TEMP_FILE_PATTERN):
-        if not (path.is_file() or path.is_symlink()):
-            continue
-        try:
-            path.unlink()
-            removed += 1
-        except OSError:
-            failures += 1
+    for pattern in TEMP_FILE_PATTERNS:
+        for path in directory.glob(pattern):
+            if not (path.is_file() or path.is_symlink()):
+                continue
+            try:
+                path.unlink()
+                removed += 1
+            except OSError:
+                failures += 1
     return removed, failures
 
 

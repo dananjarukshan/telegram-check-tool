@@ -1,4 +1,4 @@
-"""Reliable end-to-end orchestration for the image-only pipeline."""
+"""Reliable end-to-end orchestration for the image and video pipeline."""
 
 from __future__ import annotations
 
@@ -14,10 +14,14 @@ from typing import Any
 
 from app.b2_client import B2Error, create_s3_client, validate_b2_configuration
 from app.b2_indexer import B2IndexProgress, B2IndexSummary, index_b2_images
+from app.b2_video_indexer import B2VideoIndexProgress, B2VideoIndexSummary, index_b2_videos
 from app.config import AppConfig
 from app.database import get_reference_stats, open_database
 from app.matcher import MatchProgress, MatchRunSummary, MatchThresholds, match_database
+from app.extended_matcher import ExtendedMatchSummary, match_extended_database
+from app.hash_reference_importer import HashReferenceImportSummary, import_hash_references
 from app.reference_indexer import ReferenceIndexSummary, index_reference_images
+from app.reference_video_indexer import ReferenceVideoIndexSummary, index_reference_videos
 from app.reporting import ReportExportSummary, export_match_reports
 
 
@@ -39,6 +43,10 @@ class RunAllSummary:
     elapsed_seconds: float
     interrupted: bool = False
     fatal_error: str | None = None
+    hash_references: HashReferenceImportSummary | None = None
+    reference_videos: ReferenceVideoIndexSummary | None = None
+    b2_videos: B2VideoIndexSummary | None = None
+    extended_matches: ExtendedMatchSummary | None = None
 
     @property
     def succeeded(self) -> bool:
@@ -121,6 +129,20 @@ def run_all_pipeline(
             )
 
         _emit("Configuration validated.", logger, output)
+        _emit("Importing hash-only image references...", logger, output)
+        hash_reference_summary = import_hash_references(
+            config.reference_dir, config.database_path
+        )
+        _emit(
+            "Hash-only references: "
+            f"found={hash_reference_summary.found}, "
+            f"imported={hash_reference_summary.imported}, "
+            f"updated={hash_reference_summary.updated}, "
+            f"skipped={hash_reference_summary.skipped}, "
+            f"invalid={hash_reference_summary.failed}",
+            logger,
+            output,
+        )
         _emit("Hashing reference images...", logger, output)
         reference_summary = index_reference_images(
             config.reference_dir,
@@ -151,6 +173,39 @@ def run_all_pipeline(
                 reference_images=reference_count,
                 elapsed_seconds=time.perf_counter() - started,
                 interrupted=True,
+                hash_references=hash_reference_summary,
+            )
+
+        _emit("Indexing reference videos...", logger, output)
+        reference_video_summary = index_reference_videos(
+            config.reference_dir,
+            config.database_path,
+            frame_interval=config.video_frame_interval_sec,
+            stop_event=shutdown_event,
+        )
+        _emit(
+            "Reference videos: "
+            f"found={reference_video_summary.found}, "
+            f"indexed={reference_video_summary.indexed}, "
+            f"skipped={reference_video_summary.skipped}, "
+            f"frames={reference_video_summary.frames_indexed}, "
+            f"failures={reference_video_summary.failed}, "
+            f"decode_seconds={reference_video_summary.decode_seconds:.2f}",
+            logger,
+            output,
+        )
+        if reference_video_summary.interrupted or shutdown_event.is_set():
+            _emit(
+                "Run interrupted during reference video indexing; completed rows were preserved.",
+                logger,
+                output,
+            )
+            return RunAllSummary(
+                reference_index=reference_summary, b2_index=None, matches=None,
+                reports=None, reference_images=reference_count,
+                elapsed_seconds=time.perf_counter() - started, interrupted=True,
+                hash_references=hash_reference_summary,
+                reference_videos=reference_video_summary,
             )
 
         _emit("Initializing read-only B2 client...", logger, output)
@@ -176,7 +231,6 @@ def run_all_pipeline(
                 f"Archive objects scanned: {progress.objects_scanned} | "
                 f"Eligible images: {progress.eligible_images} | "
                 f"Images indexed: {progress.indexed} | "
-                "Videos indexed: 0 (image-only pipeline) | "
                 f"Skipped unchanged objects: {progress.skipped_unchanged} | "
                 f"Failures: {progress.errors} | "
                 f"Current processing rate: {progress.images_per_second:.2f} images/sec | "
@@ -220,6 +274,59 @@ def run_all_pipeline(
                 interrupted=True,
             )
 
+        _emit("Scanning eligible B2 videos...", logger, output)
+
+        def show_video_progress(progress: B2VideoIndexProgress) -> None:
+            _emit(
+                "Video progress: "
+                f"B2 objects scanned: {progress.objects_scanned} | "
+                f"Eligible videos: {progress.eligible_videos} | "
+                f"B2 videos indexed: {progress.indexed} | "
+                f"Skipped unchanged videos: {progress.skipped_unchanged} | "
+                f"Failures: {progress.errors} | "
+                f"B2 MB downloaded: {progress.bytes_processed / (1024 * 1024):.2f} | "
+                f"Video decode/frame extraction time: {progress.decode_seconds:.2f} seconds",
+                logger,
+                output,
+            )
+
+        b2_video_summary = index_b2_videos(
+            config,
+            workers=config.video_workers,
+            client=s3_client,
+            stop_event=shutdown_event,
+            progress_callback=show_video_progress,
+        )
+        if b2_video_summary.fatal_error is not None:
+            _emit(
+                f"B2 video indexing stopped: {b2_video_summary.fatal_error}",
+                logger,
+                output,
+            )
+            return RunAllSummary(
+                reference_index=reference_summary, b2_index=b2_summary,
+                matches=None, reports=None, reference_images=reference_count,
+                elapsed_seconds=time.perf_counter() - started,
+                fatal_error=b2_video_summary.fatal_error,
+                hash_references=hash_reference_summary,
+                reference_videos=reference_video_summary,
+                b2_videos=b2_video_summary,
+            )
+        if b2_video_summary.interrupted or shutdown_event.is_set():
+            _emit(
+                "Run interrupted during B2 video indexing; completed rows were preserved.",
+                logger,
+                output,
+            )
+            return RunAllSummary(
+                reference_index=reference_summary, b2_index=b2_summary,
+                matches=None, reports=None, reference_images=reference_count,
+                elapsed_seconds=time.perf_counter() - started, interrupted=True,
+                hash_references=hash_reference_summary,
+                reference_videos=reference_video_summary,
+                b2_videos=b2_video_summary,
+            )
+
         _emit("Calculating exact and perceptual matches...", logger, output)
 
         def show_match_progress(progress: MatchProgress) -> None:
@@ -259,19 +366,54 @@ def run_all_pipeline(
                 interrupted=True,
             )
 
+        _emit("Calculating hash-only image and video matches...", logger, output)
+        extended_match_summary = match_extended_database(
+            config.database_path,
+            thresholds,
+            video_phash_max=config.video_frame_phash_max,
+            video_min_ordered_frames=config.video_min_ordered_frames,
+            video_min_match_ratio=config.video_min_match_ratio,
+            stop_event=shutdown_event,
+        )
+        if extended_match_summary.interrupted or shutdown_event.is_set():
+            _emit(
+                "Run interrupted during extended matching; the previous complete extended match set was preserved.",
+                logger,
+                output,
+            )
+            return RunAllSummary(
+                reference_index=reference_summary, b2_index=b2_summary,
+                matches=match_summary, reports=None,
+                reference_images=reference_count,
+                elapsed_seconds=time.perf_counter() - started, interrupted=True,
+                hash_references=hash_reference_summary,
+                reference_videos=reference_video_summary,
+                b2_videos=b2_video_summary,
+                extended_matches=extended_match_summary,
+            )
+
         _emit("Generating match reports...", logger, output)
         report_summary = export_match_reports(config.database_path, config.report_dir)
         elapsed = time.perf_counter() - started
         similarity_candidates = (
             match_summary.strong_candidates + match_summary.review_candidates
         )
-        total_errors = reference_summary.failed + b2_summary.errors
+        total_errors = (
+            hash_reference_summary.failed + reference_summary.failed
+            + reference_video_summary.failed + b2_summary.errors
+            + b2_video_summary.errors
+        )
 
         final_lines = (
             "Run complete.",
             f"B2 objects scanned: {b2_summary.objects_scanned}",
             f"Images indexed: {b2_summary.indexed}",
-            "Videos indexed: 0 (current pipeline is image-only)",
+            f"B2 videos indexed: {b2_video_summary.indexed}",
+            f"Skipped unchanged videos: {b2_video_summary.skipped_unchanged}",
+            f"Image rate: {b2_summary.images_per_second:.2f} images/sec",
+            f"Video rate: {b2_video_summary.videos_per_second:.2f} videos/sec",
+            f"B2 MB downloaded: {(b2_summary.bytes_processed + b2_video_summary.bytes_processed) / (1024 * 1024):.2f}",
+            f"Video decode/frame extraction time: {b2_video_summary.decode_seconds + reference_video_summary.decode_seconds:.2f} seconds",
             f"Images skipped: {b2_summary.skipped_unchanged}",
             f"Skipped unchanged objects: {b2_summary.skipped_unchanged}",
             f"Errors: {total_errors}",
@@ -280,6 +422,10 @@ def run_all_pipeline(
             f"Exact matches: {match_summary.exact_matches}",
             f"Similarity candidates: {similarity_candidates}",
             f"Perceptual matches: {similarity_candidates}",
+            f"Hash-only image candidates: {extended_match_summary.hash_image_matches}",
+            f"Hash-only images found in videos: {extended_match_summary.hash_image_in_video_matches}",
+            f"Exact video matches: {extended_match_summary.exact_video_matches}",
+            f"Perceptual video matches: {extended_match_summary.perceptual_video_matches}",
             f"Channels containing matches: {report_summary.channels_with_matches}",
             f"Detailed report: {report_summary.detailed_report}",
             f"Channel summary report: {report_summary.channel_summary_report}",
@@ -296,4 +442,8 @@ def run_all_pipeline(
             reports=report_summary,
             reference_images=reference_count,
             elapsed_seconds=elapsed,
+            hash_references=hash_reference_summary,
+            reference_videos=reference_video_summary,
+            b2_videos=b2_video_summary,
+            extended_matches=extended_match_summary,
         )

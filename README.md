@@ -1,7 +1,7 @@
 # Telegram Check Tool
 
-An independent, image-only Python project for building a persistent hash index and
-comparing user-supplied reference images with media stored in Backblaze B2.
+An independent Python project for building a persistent image/video fingerprint
+index and comparing user-supplied references with media stored in Backblaze B2.
 
 ## Current scope
 
@@ -14,6 +14,9 @@ The current offline version provides:
 - EXIF-aware pHash and dHash calculation using an in-memory normalized image
 - persistent SQLite indexing at `data/media_index.db`
 - safe re-indexing and corrupt-image isolation
+- hash-only image reference import from `image_hashes.txt`
+- FFmpeg/ffprobe video metadata and deterministic sampled-frame fingerprints
+- exact-video, ordered perceptual-video, and image-hash-in-video matching
 - `status`, `hash-references`, `reference-stats`, `match`, and report-export commands
 - provider-independent exact and perceptual image comparison
 - bounded read-only B2 connection testing
@@ -22,10 +25,10 @@ The current offline version provides:
 - a Docker-based Render Background Worker that runs once and then idles
 - offline configuration, hashing, indexing, matching, reporting, and CLI tests
 
-Supported reference formats are `.jpg`, `.jpeg`, `.png`, `.webp`, and `.bmp`.
-The tool never connects to Telegram and does not process video frames. B2 is
-accessed only by explicit `b2-test` or `index-b2` commands, using read/list
-operations; matching and report export are entirely local.
+Supported image formats are `.jpg`, `.jpeg`, `.png`, `.webp`, and `.bmp`;
+supported video formats are `.mp4`, `.mov`, `.mkv`, and `.webm`. The tool never
+connects to Telegram. B2 is accessed only by explicit indexing/test commands or
+`RUN_MODE=full`, using read/list operations; matching and report export are local.
 
 ## Setup
 
@@ -85,6 +88,30 @@ View aggregate index statistics with:
 python -m app.main reference-stats
 ```
 
+## Hash-only image references and reference videos
+
+Place the block-formatted `image_hashes.txt` in `REFERENCE_DIR` and import it
+without requiring any original image files:
+
+```bash
+python -m app.main import-hash-references
+```
+
+The importer validates every block independently, normalizes the four supplied
+64-bit perceptual hashes, and updates records by a deterministic source/filename
+identity. These references have no SHA-256 value, so their results are always
+perceptual candidates.
+
+Index local `.mp4`, `.mov`, `.mkv`, and `.webm` reference files with:
+
+```bash
+python -m app.main index-reference-videos
+```
+
+Each video keeps its original-file SHA-256, ffprobe metadata, and pHash/dHash
+fingerprints sampled by FFmpeg. `VIDEO_FRAME_INTERVAL_SEC=0.5` is the default;
+unchanged videos at the same interval skip decoding on later runs.
+
 ## Offline matching
 
 Run the local reference-to-archive comparison with:
@@ -105,6 +132,12 @@ distance is compared with the configurable `PHASH_STRONG_MAX` and
 distances are not presented as universal percentage confidence values. Running
 the command again rebuilds the derived match set without duplicating rows and
 does not rescan B2.
+
+The same command also compares hash-only image references with archive images
+and indexed archive-video frames, and compares reference videos with archive
+videos. Video results are either `EXACT_VIDEO` or `PERCEPTUAL_VIDEO`; perceptual
+results require ordered multi-frame evidence and never pass from one isolated
+frame.
 
 Export the currently stored matches with:
 
@@ -154,6 +187,18 @@ Show statistics for the most recent run:
 python -m app.main index-stats
 ```
 
+Index a conservative bounded batch of changed B2 videos with one decoder:
+
+```bash
+python -m app.main index-b2-videos --limit 10 --workers 1
+python -m app.main video-index-stats
+```
+
+Video objects use the same read-only pagination and object-key/ETag/size resume
+model as images. Downloads use `b2_video_*` temporary files that are deleted
+after processing. Frame images are streamed through an FFmpeg raw-video pipe
+and are never persisted.
+
 ## Full resumable pipeline
 
 Run every stage in order from a Windows or Linux terminal:
@@ -168,11 +213,11 @@ Use a measured worker count when appropriate:
 python -m app.main run-all --workers 2
 ```
 
-The command validates configuration, checkpoints changed references, initializes
-the read-only B2 client, scans and indexes eligible images, matches the complete
-local indexes, and atomically exports all reports. Unchanged B2 objects are not
-downloaded. Re-running the command safely resumes from the object-key, ETag, and
-size checkpoints already stored in SQLite.
+The command imports `image_hashes.txt`, checkpoints changed image and video
+references, initializes the read-only B2 client, resumes eligible image and
+video indexes, rebuilds image/video matches, and atomically exports all reports.
+Unchanged B2 objects are not downloaded. Re-running safely resumes from the
+object-key, ETag, and size checkpoints stored in SQLite.
 
 Live credential-free counters are printed and written to `logs/run.log`. The log
 rotates at 5 MiB and retains three backups. Ctrl+C and SIGTERM request a
@@ -192,9 +237,9 @@ The production container uses Python 3.12 on Debian Bookworm and starts with:
 python -m app.render_worker
 ```
 
-The current project has no video download or frame-extraction implementation, so
-FFmpeg is intentionally not installed in the image. Video objects remain ignored,
-as they are locally. Add FFmpeg only when a real video-processing path is added.
+The Docker image installs Debian's `ffmpeg` package, which supplies both
+`ffmpeg` and `ffprobe` for video processing. Video concurrency defaults to one
+decoder for a 1-CPU/2-GB worker.
 
 `render.yaml` declares one Starter Background Worker in Virginia, a Docker build,
 a 300-second graceful shutdown delay, and a 1 GB persistent disk mounted at
@@ -216,6 +261,10 @@ Render prompts for `B2_ENDPOINT_URL`, `B2_KEY_ID`, `B2_APPLICATION_KEY`, and
 `B2_BUCKET_NAME` because each is declared with `sync: false`. The non-secret
 `B2_ARCHIVE_PREFIX`, thresholds, and `B2_INDEX_WORKERS` remain editable environment
 variables. No credential value belongs in `render.yaml` or the Docker image.
+
+Video settings are exposed as `VIDEO_FRAME_INTERVAL_SEC=0.5`,
+`VIDEO_WORKERS=1`, `VIDEO_FRAME_PHASH_MAX=6`,
+`VIDEO_MIN_ORDERED_FRAMES=3`, and `VIDEO_MIN_MATCH_RATIO=0.6`.
 
 The production safety gate accepts exactly two values:
 
@@ -266,7 +315,8 @@ The activated virtual environment also supports the shorter form:
 pytest -q
 ```
 
-## Image-only boundary
+## Safety boundary
 
-The current pipeline is image-only. Telegram connectivity, video downloads, and
-video-frame analysis remain intentionally unimplemented.
+The application has no Telegram connectivity and never writes to B2. Archive
+video bytes are retained only in bounded indexer-owned temporary files, while
+sampled frames exist only in the FFmpeg pipe and in-memory hashing step.

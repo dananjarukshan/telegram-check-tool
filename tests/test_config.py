@@ -21,6 +21,11 @@ def test_default_project_configuration(tmp_path: Path) -> None:
     assert config.phash_review_max == 10
     assert config.b2_index_workers == 2
     assert config.run_mode == "full"
+    assert config.video_frame_interval_sec == 0.5
+    assert config.video_workers == 1
+    assert config.video_frame_phash_max == 6
+    assert config.video_min_ordered_frames == 3
+    assert config.video_min_match_ratio == 0.6
 
 
 def test_create_directories_is_safe_and_idempotent(tmp_path: Path) -> None:
@@ -126,6 +131,28 @@ def test_b2_worker_count_is_configurable(tmp_path: Path) -> None:
     )
 
     assert config.b2_index_workers == 4
+
+
+def test_video_settings_are_configurable(tmp_path: Path) -> None:
+    config = load_config(project_root=tmp_path, environ={
+        "VIDEO_FRAME_INTERVAL_SEC": "0.25", "VIDEO_WORKERS": "2",
+        "VIDEO_FRAME_PHASH_MAX": "5", "VIDEO_MIN_ORDERED_FRAMES": "4",
+        "VIDEO_MIN_MATCH_RATIO": "0.75",
+    })
+    assert config.video_frame_interval_sec == 0.25
+    assert config.video_workers == 2
+    assert config.video_frame_phash_max == 5
+    assert config.video_min_ordered_frames == 4
+    assert config.video_min_match_ratio == 0.75
+
+
+@pytest.mark.parametrize(
+    "name,value", (("VIDEO_FRAME_INTERVAL_SEC", "0"), ("VIDEO_WORKERS", "0"),
+                    ("VIDEO_MIN_MATCH_RATIO", "1.1"))
+)
+def test_invalid_video_settings_are_rejected(tmp_path: Path, name: str, value: str) -> None:
+    with pytest.raises(ValueError, match=name):
+        load_config(project_root=tmp_path, environ={name: value})
 
 
 @pytest.mark.parametrize("configured, expected", [("idle", "idle"), ("FULL", "full")])

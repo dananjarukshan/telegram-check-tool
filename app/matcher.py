@@ -10,6 +10,8 @@ from enum import Enum
 from pathlib import Path
 from threading import Event
 
+import imagehash
+
 from app.database import (
     MatchRecord,
     clear_matches,
@@ -116,10 +118,9 @@ def hamming_distance(first_hash: str, second_hash: str) -> int:
         raise ValueError("hash values must have the same length")
 
     try:
-        difference = int(first, 16) ^ int(second, 16)
+        return int(imagehash.hex_to_hash(first) - imagehash.hex_to_hash(second))
     except ValueError as exc:
         raise ValueError("hash values must be hexadecimal") from exc
-    return difference.bit_count()
 
 
 def compare_hashes(

@@ -260,6 +260,7 @@ def test_production_artifacts_use_worker_and_exclude_local_state() -> None:
     assert 'CMD ["python", "-m", "app.render_worker"]' in dockerfile
     assert "COPY requirements.txt ./" in dockerfile
     assert "COPY app ./app" in dockerfile
+    assert "apt-get install --yes --no-install-recommends ffmpeg" in dockerfile
     for excluded in (".env", ".venv", "data", "reference_media", "reports", "logs", "temp"):
         assert excluded in dockerignore.splitlines()
 
@@ -271,6 +272,8 @@ def test_production_artifacts_use_worker_and_exclude_local_state() -> None:
     assert "maxShutdownDelaySeconds: 300" in blueprint
     assert "mountPath: /var/data" in blueprint
     assert "- key: RUN_MODE\n        value: idle" in blueprint
+    assert "- key: VIDEO_FRAME_INTERVAL_SEC\n        value: \"0.5\"" in blueprint
+    assert "- key: VIDEO_WORKERS\n        value: \"1\"" in blueprint
     for variable_name in (
         "B2_ENDPOINT_URL",
         "B2_KEY_ID",

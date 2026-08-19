@@ -40,6 +40,11 @@ class AppConfig:
     phash_review_max: int
     b2_index_workers: int
     run_mode: str
+    video_frame_interval_sec: float
+    video_workers: int
+    video_frame_phash_max: int
+    video_min_ordered_frames: int
+    video_min_match_ratio: float
 
     @property
     def b2_configured(self) -> bool:
@@ -113,6 +118,16 @@ def load_config(
             raise ValueError(f"{name} must be zero or greater")
         return value
 
+    def positive_float(name: str, default: float) -> float:
+        raw_value = values.get(name, str(default)).strip()
+        try:
+            value = float(raw_value)
+        except ValueError as exc:
+            raise ValueError(f"{name} must be a number") from exc
+        if value <= 0:
+            raise ValueError(f"{name} must be greater than zero")
+        return value
+
     phash_strong_max = non_negative_integer("PHASH_STRONG_MAX", 6)
     phash_review_max = non_negative_integer("PHASH_REVIEW_MAX", 10)
     if phash_review_max < phash_strong_max:
@@ -120,6 +135,19 @@ def load_config(
     b2_index_workers = non_negative_integer("B2_INDEX_WORKERS", 2)
     if b2_index_workers < 1:
         raise ValueError("B2_INDEX_WORKERS must be at least 1")
+    video_workers = non_negative_integer("VIDEO_WORKERS", 1)
+    if video_workers < 1:
+        raise ValueError("VIDEO_WORKERS must be at least 1")
+    video_frame_interval_sec = positive_float("VIDEO_FRAME_INTERVAL_SEC", 0.5)
+    video_frame_phash_max = non_negative_integer("VIDEO_FRAME_PHASH_MAX", 6)
+    video_min_ordered_frames = non_negative_integer(
+        "VIDEO_MIN_ORDERED_FRAMES", 3
+    )
+    if video_min_ordered_frames < 1:
+        raise ValueError("VIDEO_MIN_ORDERED_FRAMES must be at least 1")
+    video_min_match_ratio = positive_float("VIDEO_MIN_MATCH_RATIO", 0.6)
+    if video_min_match_ratio > 1:
+        raise ValueError("VIDEO_MIN_MATCH_RATIO must be no greater than 1")
     run_mode = values.get("RUN_MODE", "full").strip().casefold()
     if run_mode not in {"idle", "full"}:
         raise ValueError("RUN_MODE must be either 'idle' or 'full'")
@@ -142,4 +170,9 @@ def load_config(
         phash_review_max=phash_review_max,
         b2_index_workers=b2_index_workers,
         run_mode=run_mode,
+        video_frame_interval_sec=video_frame_interval_sec,
+        video_workers=video_workers,
+        video_frame_phash_max=video_frame_phash_max,
+        video_min_ordered_frames=video_min_ordered_frames,
+        video_min_match_ratio=video_min_match_ratio,
     )
