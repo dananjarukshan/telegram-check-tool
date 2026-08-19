@@ -1,0 +1,6 @@
+boto3
+botocore
+Pillow
+ImageHash
+python-dotenv
+pytest

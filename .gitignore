@@ -1,0 +1,30 @@
+.env
+.venv/
+data/*
+!data/.gitkeep
+reference_media/*
+!reference_media/.gitkeep
+reports/*
+!reports/.gitkeep
+temp/*
+!temp/.gitkeep
+logs/*
+!logs/.gitkeep
+__pycache__/
+.pytest_cache/
+
+# Python-generated files
+*.py[cod]
+*.egg-info/
+build/
+dist/
+
+# Test and coverage output
+.coverage
+htmlcov/
+
+# Editors and operating systems
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db

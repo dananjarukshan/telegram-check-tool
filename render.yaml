@@ -1,0 +1,44 @@
+services:
+  - type: worker
+    name: telegram-check-tool
+    runtime: docker
+    region: virginia
+    plan: starter
+    dockerfilePath: ./Dockerfile
+    dockerContext: .
+    dockerCommand: python -m app.render_worker
+    numInstances: 1
+    maxShutdownDelaySeconds: 300
+    envVars:
+      - key: RUN_MODE
+        value: idle
+      - key: B2_ENDPOINT_URL
+        sync: false
+      - key: B2_KEY_ID
+        sync: false
+      - key: B2_APPLICATION_KEY
+        sync: false
+      - key: B2_BUCKET_NAME
+        sync: false
+      - key: B2_ARCHIVE_PREFIX
+        value: telegram-media/
+      - key: DATA_DIR
+        value: /var/data/data
+      - key: REFERENCE_DIR
+        value: /var/data/reference_media
+      - key: REPORT_DIR
+        value: /var/data/RESULTS
+      - key: LOG_DIR
+        value: /var/data/logs
+      - key: TEMP_DIR
+        value: /var/data/temp
+      - key: PHASH_STRONG_MAX
+        value: "6"
+      - key: PHASH_REVIEW_MAX
+        value: "10"
+      - key: B2_INDEX_WORKERS
+        value: "2"
+    disk:
+      name: telegram-check-data
+      mountPath: /var/data
+      sizeGB: 1
