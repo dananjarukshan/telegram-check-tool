@@ -1,5 +1,6 @@
 .env
 .venv/
+.runtime/
 data/*
 !data/.gitkeep
 reference_media/*
@@ -12,6 +13,15 @@ logs/*
 !logs/.gitkeep
 __pycache__/
 .pytest_cache/
+
+# Generated CSV reports in root
+/*.csv
+
+# SQLite files
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
 
 # Python-generated files
 *.py[cod]

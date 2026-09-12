@@ -39,12 +39,33 @@ class AppConfig:
     phash_strong_max: int
     phash_review_max: int
     b2_index_workers: int
+    image_workers: int
     run_mode: str
+    continuous_mode: bool
+    b2_scan_interval_minutes: float
     video_frame_interval_sec: float
     video_workers: int
     video_frame_phash_max: int
     video_min_ordered_frames: int
     video_min_match_ratio: float
+    reference_fingerprints_path: Path
+    embedding_model_path: Path | None
+    hash_candidate_max: int
+    dhash_support_max: int
+    whash_support_max: int
+    ahash_support_max: int
+    aspect_ratio_max_difference: float
+    crop_strong_min: float
+    crop_review_min: float
+    embedding_strong_min: float
+    embedding_review_min: float
+    score_very_strong_min: float
+    score_strong_min: float
+    score_review_min: float
+    match_candidate_limit: int
+    b2_case_inbox_prefix: str
+    b2_case_results_prefix: str
+    copy_review_candidates: bool
 
     @property
     def b2_configured(self) -> bool:
@@ -128,17 +149,42 @@ def load_config(
             raise ValueError(f"{name} must be greater than zero")
         return value
 
+    def boolean(name: str, default: bool) -> bool:
+        raw_value = values.get(name, "true" if default else "false").strip().casefold()
+        if raw_value in {"1", "true", "yes", "on"}:
+            return True
+        if raw_value in {"0", "false", "no", "off"}:
+            return False
+        raise ValueError(f"{name} must be true or false")
+
+    def unit_float(name: str, default: float, *, allow_zero: bool = False) -> float:
+        raw_value = values.get(name, str(default)).strip()
+        try:
+            value = float(raw_value)
+        except ValueError as exc:
+            raise ValueError(f"{name} must be a number") from exc
+        minimum_ok = value >= 0 if allow_zero else value > 0
+        if not minimum_ok or value > 1:
+            boundary = "between zero and one" if allow_zero else "in (0, 1]"
+            raise ValueError(f"{name} must be {boundary}")
+        return value
+
     phash_strong_max = non_negative_integer("PHASH_STRONG_MAX", 6)
     phash_review_max = non_negative_integer("PHASH_REVIEW_MAX", 10)
     if phash_review_max < phash_strong_max:
         raise ValueError("PHASH_REVIEW_MAX must be greater than or equal to PHASH_STRONG_MAX")
-    b2_index_workers = non_negative_integer("B2_INDEX_WORKERS", 2)
+    # IMAGE_WORKERS is the public setting. B2_INDEX_WORKERS remains a supported
+    # alias so existing Render deployments keep working after an additive update.
+    image_worker_setting = (
+        "IMAGE_WORKERS" if "IMAGE_WORKERS" in values else "B2_INDEX_WORKERS"
+    )
+    b2_index_workers = non_negative_integer(image_worker_setting, 1)
     if b2_index_workers < 1:
-        raise ValueError("B2_INDEX_WORKERS must be at least 1")
+        raise ValueError(f"{image_worker_setting} must be at least 1")
     video_workers = non_negative_integer("VIDEO_WORKERS", 1)
     if video_workers < 1:
         raise ValueError("VIDEO_WORKERS must be at least 1")
-    video_frame_interval_sec = positive_float("VIDEO_FRAME_INTERVAL_SEC", 0.5)
+    video_frame_interval_sec = positive_float("VIDEO_FRAME_INTERVAL_SEC", 0.25)
     video_frame_phash_max = non_negative_integer("VIDEO_FRAME_PHASH_MAX", 6)
     video_min_ordered_frames = non_negative_integer(
         "VIDEO_MIN_ORDERED_FRAMES", 3
@@ -151,12 +197,58 @@ def load_config(
     run_mode = values.get("RUN_MODE", "full").strip().casefold()
     if run_mode not in {"idle", "full"}:
         raise ValueError("RUN_MODE must be either 'idle' or 'full'")
+    continuous_mode = boolean("CONTINUOUS_MODE", False)
+    b2_scan_interval_minutes = positive_float("B2_SCAN_INTERVAL_MINUTES", 10.0)
+    hash_candidate_max = non_negative_integer("HASH_CANDIDATE_MAX", 18)
+    match_candidate_limit = non_negative_integer("MATCH_CANDIDATE_LIMIT", 500)
+    if match_candidate_limit < 1:
+        raise ValueError("MATCH_CANDIDATE_LIMIT must be at least 1")
+    dhash_support_max = non_negative_integer("DHASH_SUPPORT_MAX", 10)
+    whash_support_max = non_negative_integer("WHASH_SUPPORT_MAX", 10)
+    ahash_support_max = non_negative_integer("AHASH_SUPPORT_MAX", 10)
+    aspect_ratio_max_difference = unit_float(
+        "ASPECT_RATIO_MAX_DIFFERENCE", 0.08, allow_zero=True
+    )
+    crop_strong_min = unit_float("CROP_STRONG_MIN", 0.82)
+    crop_review_min = unit_float("CROP_REVIEW_MIN", 0.65)
+    embedding_strong_min = unit_float("EMBEDDING_STRONG_MIN", 0.92)
+    embedding_review_min = unit_float("EMBEDDING_REVIEW_MIN", 0.82)
+    score_very_strong_min = unit_float("SCORE_VERY_STRONG_MIN", 0.90)
+    score_strong_min = unit_float("SCORE_STRONG_MIN", 0.78)
+    score_review_min = unit_float("SCORE_REVIEW_MIN", 0.62)
+    if crop_review_min > crop_strong_min:
+        raise ValueError("CROP_REVIEW_MIN must not exceed CROP_STRONG_MIN")
+    if embedding_review_min > embedding_strong_min:
+        raise ValueError("EMBEDDING_REVIEW_MIN must not exceed EMBEDDING_STRONG_MIN")
+    if not score_review_min <= score_strong_min <= score_very_strong_min:
+        raise ValueError(
+            "score thresholds must satisfy REVIEW <= STRONG <= VERY_STRONG"
+        )
+    reference_dir = _resolve_path(values.get("REFERENCE_DIR", "reference_media"), root)
+    reference_fingerprints_path = _resolve_path(
+        values.get(
+            "REFERENCE_FINGERPRINTS_PATH",
+            str(reference_dir / "reference_fingerprints.json"),
+        ),
+        root,
+    )
+    embedding_model_value = optional("EMBEDDING_MODEL_PATH")
+    case_inbox_prefix = values.get(
+        "B2_CASE_INBOX_PREFIX", "reference-cases/inbox/"
+    ).strip().lstrip("/")
+    case_results_prefix = values.get(
+        "B2_CASE_RESULTS_PREFIX", "case-results/"
+    ).strip().lstrip("/")
+    if not case_inbox_prefix:
+        raise ValueError("B2_CASE_INBOX_PREFIX must not be empty")
+    if not case_results_prefix:
+        raise ValueError("B2_CASE_RESULTS_PREFIX must not be empty")
+    case_inbox_prefix = case_inbox_prefix.rstrip("/") + "/"
+    case_results_prefix = case_results_prefix.rstrip("/") + "/"
 
     return AppConfig(
         project_root=root,
-        reference_dir=_resolve_path(
-            values.get("REFERENCE_DIR", "reference_media"), root
-        ),
+        reference_dir=reference_dir,
         data_dir=_resolve_path(values.get("DATA_DIR", "data"), root),
         report_dir=_resolve_path(values.get("REPORT_DIR", "reports"), root),
         temp_dir=_resolve_path(values.get("TEMP_DIR", "temp"), root),
@@ -169,10 +261,34 @@ def load_config(
         phash_strong_max=phash_strong_max,
         phash_review_max=phash_review_max,
         b2_index_workers=b2_index_workers,
+        image_workers=b2_index_workers,
         run_mode=run_mode,
+        continuous_mode=continuous_mode,
+        b2_scan_interval_minutes=b2_scan_interval_minutes,
         video_frame_interval_sec=video_frame_interval_sec,
         video_workers=video_workers,
         video_frame_phash_max=video_frame_phash_max,
         video_min_ordered_frames=video_min_ordered_frames,
         video_min_match_ratio=video_min_match_ratio,
+        reference_fingerprints_path=reference_fingerprints_path,
+        embedding_model_path=(
+            _resolve_path(embedding_model_value, root)
+            if embedding_model_value is not None else None
+        ),
+        hash_candidate_max=hash_candidate_max,
+        dhash_support_max=dhash_support_max,
+        whash_support_max=whash_support_max,
+        ahash_support_max=ahash_support_max,
+        aspect_ratio_max_difference=aspect_ratio_max_difference,
+        crop_strong_min=crop_strong_min,
+        crop_review_min=crop_review_min,
+        embedding_strong_min=embedding_strong_min,
+        embedding_review_min=embedding_review_min,
+        score_very_strong_min=score_very_strong_min,
+        score_strong_min=score_strong_min,
+        score_review_min=score_review_min,
+        match_candidate_limit=match_candidate_limit,
+        b2_case_inbox_prefix=case_inbox_prefix,
+        b2_case_results_prefix=case_results_prefix,
+        copy_review_candidates=boolean("COPY_REVIEW_CANDIDATES", False),
     )

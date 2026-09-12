@@ -108,11 +108,48 @@ Index local `.mp4`, `.mov`, `.mkv`, and `.webm` reference files with:
 python -m app.main index-reference-videos
 ```
 
-Each video keeps its original-file SHA-256, ffprobe metadata, and pHash/dHash
-fingerprints sampled by FFmpeg. `VIDEO_FRAME_INTERVAL_SEC=0.5` is the default;
+Each video keeps its original-file SHA-256, FFmpeg metadata, and pHash/dHash/wHash
+fingerprints sampled by FFmpeg. `VIDEO_FRAME_INTERVAL_SEC=0.25` is the default;
 unchanged videos at the same interval skip decoding on later runs.
 
 ## Offline matching
+
+The primary customer-case input is the generator-produced
+`reference_fingerprints.json`; original reference media is not required:
+
+```bash
+python -m app.main import-fingerprint-package reference_fingerprints.json
+python -m app.main cases
+python -m app.main match-case CASE_001
+```
+
+Every distinct package import receives a persistent `CASE_NNN` record containing
+the package filename, exact package SHA-256, import time, active state, and image
+and video reference counts. Identical re-imports resume the same case. A changed
+package uploaded at the same path creates a new case without deleting the old
+one. Cases can be retained but excluded from searching with
+`deactivate-case CASE_001`, then restored with `activate-case CASE_001`.
+
+Package import validates schema/normalization/algorithm metadata, exact hash
+lengths and lowercase hexadecimal serialization, privacy labels, and ordered
+video-frame structure. Embeddings are optional. Incompatible packages are
+rejected before any production B2 indexing or searching.
+
+Customer-case results use `EXACT_FILE_MATCH` only for identical image SHA-256
+bytes and `EXACT_VIDEO_MATCH` only for identical video SHA-256 bytes. Perceptual
+image results are `VERY_STRONG_VISUAL_MATCH`, `STRONG_VISUAL_MATCH`,
+`CROPPED_OR_EDITED_MATCH`, `IMAGE_FOUND_IN_VIDEO`, or `REVIEW_CANDIDATE`.
+Reencoded/clipped videos use `VIDEO_CLIP_MATCH` and require multiple
+chronologically ordered frame matches. Hash distances are XOR bit counts, never
+hex-character differences.
+
+For every reference lacking a confident match, `reference_summary.csv` reports
+the closest pHash/dHash distances, wHash/aHash/crop/video-frame availability,
+and `index_coverage_complete`. An incomplete scan is labeled provisional so it
+cannot be mistaken for a complete-index `NO_CONFIDENT_MATCH`.
+
+The legacy local-media matcher remains available with `match --legacy` for
+offline/internal workflows.
 
 Run the local reference-to-archive comparison with:
 
@@ -166,7 +203,7 @@ headers are never printed. Automated tests always use mocked clients.
 Index a bounded number of changed or previously unindexed archive images:
 
 ```bash
-python -m app.main index-b2 --limit 20 --workers 2
+python -m app.main index-b2 --limit 20 --workers 1
 ```
 
 Preview the same selection without downloading or changing media rows:
@@ -176,7 +213,8 @@ python -m app.main index-b2 --dry-run --limit 20
 ```
 
 The indexer scans every paginator page under the configured prefix, filters to
-supported image extensions, and uses object key, ETag, and size for resumability.
+supported image extensions, and uses object key, B2 version/ETag identity, and
+size for resumability.
 Each object is downloaded to a unique temporary file, indexed, committed to
 SQLite, and immediately removed. Video and unrelated files are ignored. No B2
 write operation is used.
@@ -199,6 +237,20 @@ model as images. Downloads use `b2_video_*` temporary files that are deleted
 after processing. Frame images are streamed through an FFmpeg raw-video pipe
 and are never persisted.
 
+Run the initial historical scan and then poll for new or changed media every ten
+minutes:
+
+```bash
+python -m app.main continuous-index
+python -m app.main continuous-index --limit 20
+```
+
+`CONTINUOUS_MODE=true` enables this behavior in the Render worker.
+`B2_SCAN_INTERVAL_MINUTES=10`, `IMAGE_WORKERS=1`, and `VIDEO_WORKERS=1` are the
+conservative defaults. Each completed cycle is recorded in SQLite and reports
+objects discovered, unchanged objects, new images/videos, download volume,
+failures, rate, and fingerprint versions.
+
 ## Full resumable pipeline
 
 Run every stage in order from a Windows or Linux terminal:
@@ -217,7 +269,7 @@ The command imports `image_hashes.txt`, checkpoints changed image and video
 references, initializes the read-only B2 client, resumes eligible image and
 video indexes, rebuilds image/video matches, and atomically exports all reports.
 Unchanged B2 objects are not downloaded. Re-running safely resumes from the
-object-key, ETag, and size checkpoints stored in SQLite.
+object-key, B2 version/ETag identity, and size checkpoints stored in SQLite.
 
 Live credential-free counters are printed and written to `logs/run.log`. The log
 rotates at 5 MiB and retains three backups. Ctrl+C and SIGTERM request a
@@ -243,11 +295,11 @@ decoder for a 1-CPU/2-GB worker.
 
 `render.yaml` declares one Starter Background Worker in Virginia, a Docker build,
 a 300-second graceful shutdown delay, and a 1 GB persistent disk mounted at
-`/var/data`. It defaults to `RUN_MODE=idle`, so the first deployment creates and
-checks persistent directories, writes a readiness message, and waits without any
-B2 access or matching. Render disk sizes can be increased but not decreased, so
-review the size before creating the service if reference files or temporary
-objects can exceed that capacity.
+`/var/data`. The supplied Blueprint uses `RUN_MODE=full` and
+`CONTINUOUS_MODE=true`, so it resumes the historical index and then polls without
+redownloading unchanged objects. Render disk sizes can be increased but not
+decreased, so review the size before creating the service if reference files or
+temporary objects can exceed that capacity.
 
 The Blueprint maps persistent state as follows:
 
@@ -259,10 +311,10 @@ The Blueprint maps persistent state as follows:
 
 Render prompts for `B2_ENDPOINT_URL`, `B2_KEY_ID`, `B2_APPLICATION_KEY`, and
 `B2_BUCKET_NAME` because each is declared with `sync: false`. The non-secret
-`B2_ARCHIVE_PREFIX`, thresholds, and `B2_INDEX_WORKERS` remain editable environment
+`B2_ARCHIVE_PREFIX`, thresholds, and `IMAGE_WORKERS` remain editable environment
 variables. No credential value belongs in `render.yaml` or the Docker image.
 
-Video settings are exposed as `VIDEO_FRAME_INTERVAL_SEC=0.5`,
+Video settings are exposed as `VIDEO_FRAME_INTERVAL_SEC=0.25`,
 `VIDEO_WORKERS=1`, `VIDEO_FRAME_PHASH_MAX=6`,
 `VIDEO_MIN_ORDERED_FRAMES=3`, and `VIDEO_MIN_MATCH_RATIO=0.6`.
 
@@ -271,12 +323,14 @@ The production safety gate accepts exactly two values:
 - `RUN_MODE=idle` starts successfully and waits without listing, downloading,
   scanning, hashing, or matching any B2 media.
 - `RUN_MODE=full` runs/resumes the existing full workflow and returns to the
-  existing safe idle state after completion.
+  existing safe idle state after completion when continuous mode is disabled.
+- `RUN_MODE=full` plus `CONTINUOUS_MODE=true` continuously updates only the
+  persistent B2 fingerprint index until SIGTERM or Ctrl+C.
 
 When `RUN_MODE` is absent, the worker retains its previous full-run behavior. This
 keeps local Windows behavior unchanged. Change the Render environment variable
-from `idle` to `full` only when production processing should begin, then deploy or
-restart the worker.
+from `full` to `idle` whenever production B2 processing should be paused, then
+deploy or restart the worker.
 
 Before the full deployment, place any required reference images in the persistent
 `REFERENCE_DIR` and perform the bounded, read-only connection check from a trusted
@@ -292,9 +346,10 @@ For the full production run, use the Docker/Render command:
 python -m app.render_worker
 ```
 
-In `RUN_MODE=full`, the worker validates configuration, runs or resumes the
-existing full workflow once, emits `COMPLETED`, and waits on an efficient event
-without rescanning B2.
+In `RUN_MODE=full`, the worker validates configuration. With
+`CONTINUOUS_MODE=true` it completes the historical B2 index and then waits on an
+efficient timed event before every incremental rescan; otherwise it runs the
+full match/report workflow once and waits without rescanning.
 SIGTERM sets the same cooperative stop event used by the CLI. Completed object
 rows are committed individually, incomplete match rebuilds roll back, temporary
 downloads are removed, and the next start skips unchanged object-key/ETag/size

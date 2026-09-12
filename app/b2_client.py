@@ -61,6 +61,7 @@ class B2ObjectInfo:
     key: str
     size: int
     etag: str | None = None
+    version_id: str | None = None
     last_modified: datetime | None = None
 
 
@@ -128,6 +129,22 @@ def iter_archive_objects(
     max_items: int | None = None,
 ) -> Iterator[B2ObjectInfo]:
     """Yield object metadata from every paginator page under the archive prefix."""
+    yield from iter_b2_objects(
+        config,
+        prefix=config.b2_archive_prefix or "",
+        client=client,
+        max_items=max_items,
+    )
+
+
+def iter_b2_objects(
+    config: AppConfig,
+    *,
+    prefix: str,
+    client: Any | None = None,
+    max_items: int | None = None,
+) -> Iterator[B2ObjectInfo]:
+    """Yield object metadata from every page under an explicit B2 prefix."""
     if max_items is not None and max_items < 1:
         raise ValueError("max_items must be at least 1")
     validate_b2_configuration(config)
@@ -136,14 +153,14 @@ def iter_archive_objects(
         raise B2ConfigurationError(
             "B2 configuration is incomplete; check the local connection settings."
         )
-    archive_prefix = config.b2_archive_prefix or ""
+    object_prefix = prefix.lstrip("/")
 
     try:
         s3_client = client if client is not None else create_s3_client(config)
         paginator = s3_client.get_paginator("list_objects_v2")
         paginate_arguments: dict[str, Any] = {
             "Bucket": bucket_name,
-            "Prefix": archive_prefix,
+            "Prefix": object_prefix,
         }
         if max_items is not None:
             paginate_arguments["PaginationConfig"] = {
@@ -164,11 +181,68 @@ def iter_archive_objects(
                     key=str(key),
                     size=int(item.get("Size", 0)),
                     etag=str(item["ETag"]) if item.get("ETag") is not None else None,
+                    version_id=(
+                        str(item["VersionId"])
+                        if item.get("VersionId") is not None
+                        else None
+                    ),
                     last_modified=(
                         last_modified if isinstance(last_modified, datetime) else None
                     ),
                 )
                 yielded += 1
+    except Exception as error:
+        raise_safe_b2_error(error)
+
+
+def copy_b2_object(
+    config: AppConfig,
+    source_key: str,
+    result_key: str,
+    *,
+    client: Any | None = None,
+) -> None:
+    """Copy one object inside the configured bucket without downloading it."""
+    validate_b2_configuration(config)
+    bucket_name = config.b2_bucket_name
+    if bucket_name is None:
+        raise B2ConfigurationError(
+            "B2 configuration is incomplete; check the local connection settings."
+        )
+    try:
+        s3_client = client if client is not None else create_s3_client(config)
+        s3_client.copy_object(
+            Bucket=bucket_name,
+            Key=result_key,
+            CopySource={"Bucket": bucket_name, "Key": source_key},
+        )
+    except Exception as error:
+        raise_safe_b2_error(error)
+
+
+def put_b2_bytes(
+    config: AppConfig,
+    object_key: str,
+    payload: bytes,
+    *,
+    content_type: str,
+    client: Any | None = None,
+) -> None:
+    """Atomically replace a small generated case artifact in B2."""
+    validate_b2_configuration(config)
+    bucket_name = config.b2_bucket_name
+    if bucket_name is None:
+        raise B2ConfigurationError(
+            "B2 configuration is incomplete; check the local connection settings."
+        )
+    try:
+        s3_client = client if client is not None else create_s3_client(config)
+        s3_client.put_object(
+            Bucket=bucket_name,
+            Key=object_key,
+            Body=payload,
+            ContentType=content_type,
+        )
     except Exception as error:
         raise_safe_b2_error(error)
 

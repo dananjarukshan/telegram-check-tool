@@ -5,16 +5,23 @@ from __future__ import annotations
 import json
 import subprocess
 import time
+from fractions import Fraction
 from dataclasses import dataclass
 from pathlib import Path
 from threading import Event
 from typing import Any, Callable
 
-import imagehash
+import imageio_ffmpeg
 from PIL import Image
 
 from app.database import VideoFrameRecord
 from app.hashing import calculate_sha256
+from app.hashing import basic_perceptual_hashes
+from app.fingerprint_spec import (
+    FINGERPRINT_SCHEMA_VERSION,
+    NORMALIZATION_VERSION,
+    serialized_algorithm_metadata,
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -25,6 +32,7 @@ class VideoProbe:
     codec_name: str | None
     container_name: str | None
     metadata_json: str
+    fps: float | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -137,11 +145,14 @@ def sample_video_frames(
     """Stream RGB frames from FFmpeg, retaining only compact hashes in memory."""
     if interval_sec <= 0:
         raise ValueError("interval_sec must be greater than zero")
-    fps = 1.0 / interval_sec
+    interval = Fraction(str(interval_sec))
+    frame_rate = Fraction(interval.denominator, interval.numerator)
+    fps_expression = f"{frame_rate.numerator}/{frame_rate.denominator}"
     command = [
         ffmpeg_command, "-nostdin", "-v", "error", "-i", str(Path(file_path)),
         "-map", "0:v:0", "-an", "-sn", "-dn",
-        "-vf", f"fps=fps={fps:.12g}:start_time=0",
+        "-vf",
+        f"fps=fps={fps_expression}:start_time=0:round=near:eof_action=pass",
         "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1",
     ]
     try:
@@ -167,15 +178,24 @@ def sample_video_frames(
             if len(raw_frame) != frame_size:
                 raise VideoProcessingError("ffmpeg returned a partial video frame")
             with Image.frombytes("RGB", (probe.width, probe.height), raw_frame) as frame:
-                phash = str(imagehash.phash(frame))
-                dhash = str(imagehash.dhash(frame))
+                hashes = basic_perceptual_hashes(frame)
             frame_index = len(frames)
+            timestamp = float(interval * frame_index)
+            if timestamp >= probe.duration - 1e-9:
+                break
             frames.append(
                 VideoFrameRecord(
                     frame_index=frame_index,
-                    timestamp=round(frame_index * interval_sec, 6),
-                    phash=phash,
-                    dhash=dhash,
+                    timestamp=(
+                        0.0 if round(timestamp, 9) == 0 else round(timestamp, 9)
+                    ),
+                    phash=hashes["phash"],
+                    dhash=hashes["dhash"],
+                    whash=hashes["whash"],
+                    fingerprint_spec_version=FINGERPRINT_SCHEMA_VERSION,
+                    fingerprint_schema_version=FINGERPRINT_SCHEMA_VERSION,
+                    normalization_version=NORMALIZATION_VERSION,
+                    algorithm_metadata_json=serialized_algorithm_metadata(),
                 )
             )
         stderr = b"" if process.stderr is None else process.stderr.read()
@@ -202,18 +222,89 @@ def analyze_video(
     interval_sec: float,
     *,
     stop_event: Event | None = None,
+    embedder: Any | None = None,
 ) -> VideoAnalysis:
+    """Analyze video with the generator's exact FFmpeg sampling contract."""
+    if interval_sec <= 0:
+        raise ValueError("interval_sec must be greater than zero")
     path = Path(file_path)
     sha256 = calculate_sha256(path)
-    probe = probe_video(path)
+    source_reader = imageio_ffmpeg.read_frames(str(path), pix_fmt="rgb24")
+    try:
+        source_meta = next(source_reader)
+    finally:
+        source_reader.close()
+    duration = float(source_meta.get("duration") or 0.0)
+    fps = float(source_meta.get("fps") or 0.0)
+    source_size = source_meta.get("size") or source_meta.get("source_size")
+    if duration <= 0 or fps <= 0 or not source_size or len(source_size) != 2:
+        raise VideoProcessingError("FFmpeg did not report complete video metadata")
+
+    interval = Fraction(str(interval_sec))
+    frame_rate = Fraction(interval.denominator, interval.numerator)
+    fps_filter = (
+        f"fps=fps={frame_rate.numerator}/{frame_rate.denominator}:"
+        "start_time=0:round=near:eof_action=pass"
+    )
     decode_started = time.perf_counter()
-    frames = sample_video_frames(
-        path, probe, interval_sec, stop_event=stop_event
+    reader = imageio_ffmpeg.read_frames(
+        str(path), pix_fmt="rgb24", output_params=["-vf", fps_filter]
+    )
+    frames_list: list[VideoFrameRecord] = []
+    try:
+        sampled_meta = next(reader)
+        sampled_size = sampled_meta.get("size") or sampled_meta.get("source_size")
+        if not sampled_size or len(sampled_size) != 2:
+            raise VideoProcessingError("FFmpeg did not report sampled-frame dimensions")
+        width, height = int(sampled_size[0]), int(sampled_size[1])
+        expected_bytes = width * height * 3
+        for frame_index, raw_frame in enumerate(reader):
+            if stop_event is not None and stop_event.is_set():
+                raise InterruptedError("video frame extraction interrupted")
+            timestamp = float(interval * frame_index)
+            if timestamp >= duration - 1e-9:
+                break
+            if len(raw_frame) != expected_bytes:
+                raise VideoProcessingError(
+                    f"decoded frame has {len(raw_frame)} bytes; expected {expected_bytes}"
+                )
+            frame = Image.frombytes("RGB", (width, height), raw_frame)
+            hashes = basic_perceptual_hashes(frame)
+            embedding_json = (
+                json.dumps(embedder.embed(frame), separators=(",", ":"))
+                if embedder is not None else None
+            )
+            frames_list.append(
+                VideoFrameRecord(
+                    frame_index=frame_index,
+                    timestamp=(0.0 if round(timestamp, 9) == 0 else round(timestamp, 9)),
+                    phash=hashes["phash"],
+                    dhash=hashes["dhash"],
+                    whash=hashes["whash"],
+                    visual_embedding_json=embedding_json,
+                    fingerprint_spec_version=FINGERPRINT_SCHEMA_VERSION,
+                    fingerprint_schema_version=FINGERPRINT_SCHEMA_VERSION,
+                    normalization_version=NORMALIZATION_VERSION,
+                    algorithm_metadata_json=serialized_algorithm_metadata(),
+                )
+            )
+    finally:
+        reader.close()
+    if not frames_list:
+        raise VideoProcessingError("FFmpeg produced no sampled frames")
+    probe = VideoProbe(
+        duration=(0.0 if round(duration, 6) == 0 else round(duration, 6)),
+        width=width,
+        height=height,
+        codec_name=str(source_meta.get("codec") or "") or None,
+        container_name=None,
+        metadata_json=json.dumps(source_meta, sort_keys=True, default=str, separators=(",", ":")),
+        fps=(0.0 if round(fps, 6) == 0 else round(fps, 6)),
     )
     return VideoAnalysis(
         sha256=sha256,
         file_size=path.stat().st_size,
         probe=probe,
-        frames=frames,
+        frames=tuple(frames_list),
         decode_seconds=time.perf_counter() - decode_started,
     )

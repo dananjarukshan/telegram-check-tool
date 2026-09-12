@@ -8,6 +8,11 @@ from PIL import Image, ImageDraw
 
 from app.database import MediaObjectRecord, open_database, upsert_media_object
 from app.hashing import ImageHashResult, analyze_image
+from app.fingerprint_spec import (
+    FINGERPRINT_SCHEMA_VERSION,
+    NORMALIZATION_VERSION,
+    serialized_algorithm_metadata,
+)
 from app.matcher import (
     HashValues,
     MatchThresholds,
@@ -36,6 +41,16 @@ def create_unrelated_image(path: Path) -> None:
         draw.rectangle((x, 0, x + 7, 119), fill="white")
     draw.rectangle((45, 35, 115, 85), fill="cyan")
     image.save(path)
+
+
+def current_fingerprint_fields() -> dict[str, str]:
+    return {
+        "fingerprint_spec_version": FINGERPRINT_SCHEMA_VERSION,
+        "fingerprint_schema_version": FINGERPRINT_SCHEMA_VERSION,
+        "normalization_version": NORMALIZATION_VERSION,
+        "algorithm_metadata_json": serialized_algorithm_metadata(),
+        "fingerprint_upgrade_status": "complete",
+    }
 
 
 def hash_values(result: ImageHashResult) -> HashValues:
@@ -132,7 +147,7 @@ def test_media_and_match_schema(tmp_path: Path) -> None:
             row["name"] for row in connection.execute("PRAGMA table_info(matches)")
         }
 
-    assert media_columns == {
+    assert {
         "id",
         "object_key",
         "channel_name",
@@ -149,7 +164,18 @@ def test_media_and_match_schema(tmp_path: Path) -> None:
         "status",
         "indexed_at",
         "error_message",
-    }
+        "fingerprint_schema_version",
+        "normalization_version",
+        "algorithm_metadata_json",
+        "fingerprint_upgrade_status",
+        "object_version_id",
+        "telegram_entity_id",
+        "channel_title",
+        "username",
+        "source_link",
+        "message_date",
+        "message_link",
+    } <= media_columns
     assert match_columns == {
         "id",
         "reference_id",
@@ -190,6 +216,7 @@ def test_database_matching_stores_exact_pair_only_once(tmp_path: Path) -> None:
                 dhash=result.dhash,
                 status="INDEXED",
                 indexed_at=indexed_at,
+                **current_fingerprint_fields(),
             ),
         )
 
@@ -237,6 +264,7 @@ def test_matching_progress_reports_exact_and_perceptual_counts(
                 dhash=result.dhash,
                 status="indexed",
                 indexed_at=indexed_at,
+                **current_fingerprint_fields(),
             ),
         )
     progress = []

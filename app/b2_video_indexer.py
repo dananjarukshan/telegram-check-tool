@@ -20,8 +20,10 @@ from app.b2_client import (
     raise_safe_b2_error, validate_b2_configuration,
 )
 from app.b2_indexer import (
-    extract_message_id, format_last_modified, normalize_etag,
+    extract_message_id, format_last_modified, has_current_fingerprint,
+    normalize_etag,
 )
+from app.b2_metadata import B2TelegramMetadata, read_b2_telegram_metadata
 from app.config import AppConfig
 from app.database import (
     ArchiveVideoRecord, VideoFrameRecord, finish_video_index_run,
@@ -30,6 +32,12 @@ from app.database import (
 )
 from app.reference_video_indexer import SUPPORTED_VIDEO_EXTENSIONS
 from app.video_processing import VideoAnalysis, analyze_video
+from app.fingerprint_spec import (
+    FINGERPRINT_SCHEMA_VERSION,
+    NORMALIZATION_VERSION,
+    serialized_algorithm_metadata,
+)
+from app.fingerprint_package import load_fingerprint_package, validate_runtime_compatibility
 
 
 MAX_ERROR_LENGTH = 200
@@ -94,30 +102,61 @@ def extract_video_channel_name(object_key: str) -> str | None:
 def is_unchanged_indexed_video(
     existing: Any, obj: B2ObjectInfo, frame_interval: float
 ) -> bool:
-    return bool(
-        existing is not None
-        and str(existing["status"]).casefold() == "indexed"
-        and normalize_etag(existing["etag"]) == normalize_etag(obj.etag)
-        and normalize_etag(obj.etag) is not None
-        and existing["file_size"] is not None
-        and int(existing["file_size"]) == obj.size
-        and float(existing["frame_interval"]) == frame_interval
-    )
+    if (
+        existing is None
+        or str(existing["status"]).casefold() != "indexed"
+        or existing["file_size"] is None
+        or int(existing["file_size"]) != obj.size
+        or float(existing["frame_interval"]) != frame_interval
+    ):
+        return False
+    current_version = (obj.version_id or "").strip() or None
+    stored_version = (existing["object_version_id"] or "").strip() or None
+    if current_version is not None:
+        return current_version == stored_version
+    current_etag = normalize_etag(obj.etag)
+    if current_etag is not None:
+        return current_etag == normalize_etag(existing["etag"])
+    current_modified = format_last_modified(obj.last_modified)
+    return current_modified is not None and current_modified == existing["last_modified"]
+
+
+def _source_fields(
+    obj: B2ObjectInfo, source: B2TelegramMetadata
+) -> dict[str, str | int | None]:
+    return {
+        "channel_name": source.channel_title or extract_video_channel_name(obj.key),
+        "channel_title": source.channel_title,
+        "message_id": source.message_id,
+        "object_version_id": source.object_version_id or obj.version_id,
+        "telegram_entity_id": source.telegram_entity_id,
+        "username": source.username,
+        "source_link": source.source_link,
+        "message_date": source.message_date,
+        "message_link": source.message_link,
+        "b2_metadata_json": source.b2_metadata_json,
+    }
 
 
 def _base_record(
     obj: B2ObjectInfo, frame_interval: float, *, status: str,
     error_message: str | None = None,
+    source: B2TelegramMetadata | None = None,
 ) -> ArchiveVideoRecord:
+    resolved_source = source or B2TelegramMetadata(
+        object_version_id=obj.version_id,
+        channel_title=extract_video_channel_name(obj.key),
+        message_id=extract_message_id(obj.key),
+    )
     return ArchiveVideoRecord(
-        object_key=obj.key, channel_name=extract_video_channel_name(obj.key),
-        message_id=extract_message_id(obj.key), file_size=obj.size,
+        object_key=obj.key, file_size=obj.size,
         etag=normalize_etag(obj.etag),
         last_modified=format_last_modified(obj.last_modified), sha256=None,
         duration=None, width=None, height=None, codec_name=None,
         container_name=None, metadata_json=None, frame_interval=frame_interval,
         status=status, indexed_at=datetime.now(timezone.utc).isoformat(),
         error_message=error_message[:MAX_ERROR_LENGTH] if error_message else None,
+        **_source_fields(obj, resolved_source),
     )
 
 
@@ -139,7 +178,19 @@ def _download_and_analyze(
         raise B2ConfigurationError("B2 configuration is incomplete; check the local connection settings.")
     temporary_path: Path | None = None
     download_complete = False
+    source = B2TelegramMetadata(
+        object_version_id=obj.version_id,
+        channel_title=extract_video_channel_name(obj.key),
+        message_id=extract_message_id(obj.key),
+    )
     try:
+        source = read_b2_telegram_metadata(
+            client,
+            config.b2_bucket_name,
+            obj,
+            fallback_channel_title=extract_video_channel_name(obj.key),
+            fallback_message_id=extract_message_id(obj.key),
+        )
         with tempfile.NamedTemporaryFile(
             dir=config.temp_dir, prefix="b2_video_",
             suffix=PurePosixPath(obj.key).suffix.lower(), delete=False,
@@ -154,11 +205,14 @@ def _download_and_analyze(
         if not analysis.frames:
             raise ValueError("no sampled frames were produced")
         probe = analysis.probe
+        compatible = bool(
+            probe.fps is not None
+            and all(frame.whash is not None for frame in analysis.frames)
+        )
         return VideoObjectOutcome(
             ArchiveVideoRecord(
                 object_key=obj.key,
-                channel_name=extract_video_channel_name(obj.key),
-                message_id=extract_message_id(obj.key), file_size=obj.size,
+                file_size=obj.size,
                 etag=normalize_etag(obj.etag),
                 last_modified=format_last_modified(obj.last_modified),
                 sha256=analysis.sha256, duration=probe.duration,
@@ -169,6 +223,23 @@ def _download_and_analyze(
                 frame_interval=config.video_frame_interval_sec,
                 status="indexed", indexed_at=datetime.now(timezone.utc).isoformat(),
                 decode_seconds=analysis.decode_seconds,
+                fps=probe.fps,
+                fingerprint_spec_version=(
+                    FINGERPRINT_SCHEMA_VERSION if compatible else None
+                ),
+                fingerprint_schema_version=(
+                    FINGERPRINT_SCHEMA_VERSION if compatible else None
+                ),
+                normalization_version=(
+                    NORMALIZATION_VERSION if compatible else None
+                ),
+                algorithm_metadata_json=(
+                    serialized_algorithm_metadata() if compatible else None
+                ),
+                fingerprint_upgrade_status=(
+                    "complete" if compatible else "pending"
+                ),
+                **_source_fields(obj, source),
             ),
             analysis.frames, analysis.file_size,
         )
@@ -215,6 +286,9 @@ def index_b2_videos(
     if progress_interval < 1:
         raise ValueError("progress_interval must be at least 1")
     validate_b2_configuration(config)
+    validate_runtime_compatibility()
+    if config.reference_fingerprints_path.is_file():
+        load_fingerprint_package(config.reference_fingerprints_path)
     config.create_directories()
     started_at = datetime.now(timezone.utc).isoformat()
     started_timer = time.perf_counter()
@@ -225,6 +299,7 @@ def index_b2_videos(
     decode_seconds = 0.0
     candidates = 0
     interrupted = False
+    scan_complete = True
     fatal_error: str | None = None
     would_process: list[B2ObjectInfo] = []
     pending: dict[Future[VideoObjectOutcome], B2ObjectInfo] = {}
@@ -295,6 +370,7 @@ def index_b2_videos(
             for obj in iter_archive_objects(config, client=s3_client):
                 if stopped():
                     interrupted = True
+                    scan_complete = False
                     break
                 counters["objects_scanned"] += 1
                 if not is_supported_video_key(obj.key):
@@ -304,11 +380,12 @@ def index_b2_videos(
                 existing = get_archive_video(connection, obj.key)
                 if is_unchanged_indexed_video(
                     existing, obj, config.video_frame_interval_sec
-                ):
+                ) and has_current_fingerprint(existing):
                     counters["skipped"] += 1
                     emit()
                     continue
                 if limit is not None and candidates >= limit:
+                    scan_complete = False
                     break
                 candidates += 1
                 if dry_run:
@@ -332,8 +409,10 @@ def index_b2_videos(
                 persist(True)
         except KeyboardInterrupt:
             interrupted = True
+            scan_complete = False
         except B2Error as error:
             fatal_error = str(error)
+            scan_complete = False
         finally:
             if executor is not None:
                 for future in pending:
@@ -350,6 +429,10 @@ def index_b2_videos(
                 skipped_unchanged=counters["skipped"], errors=counters["errors"],
                 bytes_processed=counters["bytes"], decode_seconds=decode_seconds,
                 elapsed_seconds=elapsed_seconds,
+                fatal_error=fatal_error,
+                scan_complete=(
+                    scan_complete and not interrupted and fatal_error is None
+                ),
             )
             connection.commit()
     return B2VideoIndexSummary(

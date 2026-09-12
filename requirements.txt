@@ -1,6 +1,10 @@
 boto3
 botocore
-Pillow
-ImageHash
+Pillow==12.3.0
+ImageHash==4.3.2
+numpy==2.2.6
+scipy==1.15.3
+PyWavelets==1.8.0
+imageio-ffmpeg==0.6.0
 python-dotenv
 pytest

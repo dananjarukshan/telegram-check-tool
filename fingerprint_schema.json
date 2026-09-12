@@ -1,0 +1,341 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://telegram-check-tool.local/schemas/reference-fingerprints-1.2.0.json",
+  "title": "Reference fingerprint package",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "generator_version",
+    "fingerprint_schema_version",
+    "normalization_version",
+    "algorithm_metadata",
+    "hash_library_versions",
+    "settings",
+    "images",
+    "videos",
+    "errors"
+  ],
+  "properties": {
+    "generator_version": { "const": "1.2.0" },
+    "fingerprint_schema_version": { "const": "1.2.0" },
+    "normalization_version": { "const": "exif-transpose-rgb-white-v1" },
+    "algorithm_metadata": { "$ref": "#/$defs/algorithmMetadata" },
+    "hash_library_versions": { "$ref": "#/$defs/libraryVersions" },
+    "settings": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "video_frame_interval_seconds",
+        "embedding",
+        "include_original_filenames"
+      ],
+      "properties": {
+        "video_frame_interval_seconds": { "type": "number", "exclusiveMinimum": 0 },
+        "embedding": { "$ref": "#/$defs/embeddingSettings" },
+        "include_original_filenames": { "type": "boolean" }
+      }
+    },
+    "images": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/imageFingerprint" }
+    },
+    "videos": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/videoFingerprint" }
+    },
+    "errors": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["reference_label", "message"],
+        "properties": {
+          "reference_label": { "$ref": "#/$defs/referenceLabel" },
+          "original_filename": { "$ref": "#/$defs/originalFilename" },
+          "message": { "type": "string", "minLength": 1 }
+        }
+      }
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "settings": {
+            "required": ["include_original_filenames"],
+            "properties": { "include_original_filenames": { "const": false } }
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "images": {
+            "items": { "not": { "required": ["original_filename"] } }
+          },
+          "videos": {
+            "items": { "not": { "required": ["original_filename"] } }
+          },
+          "errors": {
+            "items": { "not": { "required": ["original_filename"] } }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "settings": {
+            "required": ["include_original_filenames"],
+            "properties": { "include_original_filenames": { "const": true } }
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "images": { "items": { "required": ["original_filename"] } },
+          "videos": { "items": { "required": ["original_filename"] } },
+          "errors": { "items": { "required": ["original_filename"] } }
+        }
+      }
+    }
+  ],
+  "$defs": {
+    "algorithmMetadata": {
+      "const": {
+        "sha256": {
+          "algorithm": "SHA-256",
+          "scope": "exact_file_bytes",
+          "hex_characters": 64,
+          "serialization": "lowercase_hex_no_prefix"
+        },
+        "phash": {
+          "algorithm": "ImageHash.phash",
+          "bits": 64,
+          "hash_size": 8,
+          "highfreq_factor": 4,
+          "hex_characters": 16,
+          "serialization": "lowercase_hex_no_prefix"
+        },
+        "dhash": {
+          "algorithm": "ImageHash.dhash_horizontal",
+          "bits": 64,
+          "hash_size": 8,
+          "hex_characters": 16,
+          "serialization": "lowercase_hex_no_prefix"
+        },
+        "whash": {
+          "algorithm": "ImageHash.whash",
+          "bits": 64,
+          "hash_size": 8,
+          "image_scale": null,
+          "mode": "haar",
+          "remove_max_haar_ll": true,
+          "hex_characters": 16,
+          "serialization": "lowercase_hex_no_prefix"
+        },
+        "ahash": {
+          "algorithm": "ImageHash.average_hash",
+          "bits": 64,
+          "hash_size": 8,
+          "hex_characters": 16,
+          "serialization": "lowercase_hex_no_prefix"
+        },
+        "crop_resistant_phash": {
+          "algorithm": "ImageHash.crop_resistant_hash_with_phash",
+          "segment_hash_bits": 64,
+          "limit_segments": null,
+          "segment_threshold": 128,
+          "min_segment_size": 500,
+          "segmentation_image_size": 300,
+          "serialization": "ascending_array_of_lowercase_16_character_hex"
+        },
+        "video_frames": {
+          "decoder_pixel_format": "rgb24",
+          "timestamp_origin_seconds": 0,
+          "sampling_filter": "fps=fps=N/M:start_time=0:round=near:eof_action=pass",
+          "frame_hashes": ["phash", "dhash", "whash"]
+        }
+      }
+    },
+    "sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "hash64": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{16}$"
+    },
+    "referenceLabel": {
+      "type": "string",
+      "pattern": "^reference_[0-9]{3,}$"
+    },
+    "originalFilename": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "^[^/\\\\]+$"
+    },
+    "embedding": {
+      "type": "array",
+      "minItems": 1,
+      "items": { "type": "number" }
+    },
+    "libraryVersions": {
+      "type": "object",
+      "required": [
+        "python",
+        "Pillow",
+        "ImageHash",
+        "numpy",
+        "scipy",
+        "PyWavelets",
+        "imageio-ffmpeg",
+        "ffmpeg"
+      ],
+      "properties": {
+        "python": { "type": "string" },
+        "Pillow": { "type": "string" },
+        "ImageHash": { "type": "string" },
+        "numpy": { "type": "string" },
+        "scipy": { "type": "string" },
+        "PyWavelets": { "type": "string" },
+        "imageio-ffmpeg": { "type": "string" },
+        "ffmpeg": { "type": "string" },
+        "onnxruntime": { "type": "string" }
+      },
+      "additionalProperties": { "type": "string" }
+    },
+    "embeddingSettings": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["enabled"],
+          "properties": { "enabled": { "const": false } }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["enabled", "runtime", "model_sha256", "preprocessing_version"],
+          "properties": {
+            "enabled": { "const": true },
+            "runtime": { "const": "onnxruntime-cpu" },
+            "model_sha256": { "$ref": "#/$defs/sha256" },
+            "preprocessing_version": { "const": "imagenet-rgb-224-v1" }
+          }
+        }
+      ]
+    },
+    "compatibilityMetadata": {
+      "type": "object",
+      "required": [
+        "fingerprint_schema_version",
+        "hash_library_versions",
+        "normalization_version"
+      ],
+      "properties": {
+        "fingerprint_schema_version": { "const": "1.2.0" },
+        "hash_library_versions": { "$ref": "#/$defs/libraryVersions" },
+        "normalization_version": { "const": "exif-transpose-rgb-white-v1" }
+      }
+    },
+    "imageFingerprint": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "reference_id",
+        "reference_label",
+        "sha256",
+        "phash",
+        "dhash",
+        "whash",
+        "ahash",
+        "crop_resistant_phash",
+        "original_width",
+        "original_height",
+        "width",
+        "height",
+        "aspect_ratio",
+        "file_size",
+        "format",
+        "fingerprint_schema_version",
+        "hash_library_versions",
+        "normalization_version"
+      ],
+      "properties": {
+        "reference_id": { "type": "string", "pattern": "^image_sha256:[0-9a-f]{64}$" },
+        "reference_label": { "$ref": "#/$defs/referenceLabel" },
+        "original_filename": { "$ref": "#/$defs/originalFilename" },
+        "sha256": { "$ref": "#/$defs/sha256" },
+        "phash": { "$ref": "#/$defs/hash64" },
+        "dhash": { "$ref": "#/$defs/hash64" },
+        "whash": { "$ref": "#/$defs/hash64" },
+        "ahash": { "$ref": "#/$defs/hash64" },
+        "crop_resistant_phash": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "$ref": "#/$defs/hash64" }
+        },
+        "original_width": { "type": "integer", "minimum": 1 },
+        "original_height": { "type": "integer", "minimum": 1 },
+        "width": { "type": "integer", "minimum": 1 },
+        "height": { "type": "integer", "minimum": 1 },
+        "aspect_ratio": { "type": "number", "exclusiveMinimum": 0 },
+        "file_size": { "type": "integer", "minimum": 0 },
+        "format": { "enum": ["JPEG", "PNG", "WEBP", "BMP"] },
+        "visual_embedding": { "$ref": "#/$defs/embedding" },
+        "fingerprint_schema_version": { "const": "1.2.0" },
+        "hash_library_versions": { "$ref": "#/$defs/libraryVersions" },
+        "normalization_version": { "const": "exif-transpose-rgb-white-v1" }
+      }
+    },
+    "videoFrame": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["timestamp", "phash", "dhash", "whash"],
+      "properties": {
+        "timestamp": { "type": "number", "minimum": 0 },
+        "phash": { "$ref": "#/$defs/hash64" },
+        "dhash": { "$ref": "#/$defs/hash64" },
+        "whash": { "$ref": "#/$defs/hash64" },
+        "visual_embedding": { "$ref": "#/$defs/embedding" }
+      }
+    },
+    "videoFingerprint": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "reference_id",
+        "reference_label",
+        "sha256",
+        "duration",
+        "width",
+        "height",
+        "fps",
+        "file_size",
+        "format",
+        "frame_interval_seconds",
+        "frames",
+        "fingerprint_schema_version",
+        "hash_library_versions",
+        "normalization_version"
+      ],
+      "properties": {
+        "reference_id": { "type": "string", "pattern": "^video_sha256:[0-9a-f]{64}$" },
+        "reference_label": { "$ref": "#/$defs/referenceLabel" },
+        "original_filename": { "$ref": "#/$defs/originalFilename" },
+        "sha256": { "$ref": "#/$defs/sha256" },
+        "duration": { "type": "number", "exclusiveMinimum": 0 },
+        "width": { "type": "integer", "minimum": 1 },
+        "height": { "type": "integer", "minimum": 1 },
+        "fps": { "type": "number", "exclusiveMinimum": 0 },
+        "file_size": { "type": "integer", "minimum": 0 },
+        "format": { "enum": ["MP4", "MOV", "MKV", "WEBM"] },
+        "frame_interval_seconds": { "type": "number", "exclusiveMinimum": 0 },
+        "frames": { "type": "array", "minItems": 1, "items": { "$ref": "#/$defs/videoFrame" } },
+        "fingerprint_schema_version": { "const": "1.2.0" },
+        "hash_library_versions": { "$ref": "#/$defs/libraryVersions" },
+        "normalization_version": { "const": "exif-transpose-rgb-white-v1" }
+      }
+    }
+  }
+}

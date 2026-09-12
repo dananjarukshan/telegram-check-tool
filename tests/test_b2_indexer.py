@@ -21,6 +21,21 @@ from app.database import (
     open_database,
     upsert_media_object,
 )
+from app.fingerprint_spec import (
+    FINGERPRINT_SCHEMA_VERSION,
+    NORMALIZATION_VERSION,
+    serialized_algorithm_metadata,
+)
+
+
+def current_fingerprint_fields() -> dict[str, str]:
+    return {
+        "fingerprint_spec_version": FINGERPRINT_SCHEMA_VERSION,
+        "fingerprint_schema_version": FINGERPRINT_SCHEMA_VERSION,
+        "normalization_version": NORMALIZATION_VERSION,
+        "algorithm_metadata_json": serialized_algorithm_metadata(),
+        "fingerprint_upgrade_status": "complete",
+    }
 
 
 def configured_b2(tmp_path: Path) -> AppConfig:
@@ -141,6 +156,7 @@ def test_existing_indexed_object_is_skipped(tmp_path: Path) -> None:
                 phash="0" * 16,
                 dhash="0" * 16,
                 status="indexed",
+                **current_fingerprint_fields(),
             ),
         )
     client = mock_client(
@@ -170,6 +186,7 @@ def test_changed_etag_is_reindexed(tmp_path: Path) -> None:
                 phash="0" * 16,
                 dhash="0" * 16,
                 status="indexed",
+                **current_fingerprint_fields(),
             ),
         )
         original_id = get_media_object(connection, key)["id"]
@@ -326,6 +343,7 @@ def test_limit_counts_only_changed_or_unindexed_images(tmp_path: Path) -> None:
                 phash="0" * 16,
                 dhash="0" * 16,
                 status="indexed",
+                **current_fingerprint_fields(),
             ),
         )
     client = mock_client(

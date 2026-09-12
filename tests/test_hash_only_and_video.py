@@ -27,6 +27,11 @@ from app.hash_reference_importer import (
     import_hash_references, parse_hash_reference_text,
 )
 from app.reference_video_indexer import index_reference_videos
+from app.fingerprint_spec import (
+    FINGERPRINT_SCHEMA_VERSION,
+    NORMALIZATION_VERSION,
+    serialized_algorithm_metadata,
+)
 from app.video_processing import (
     VideoAnalysis, VideoProbe, probe_video, sample_video_frames,
 )
@@ -45,6 +50,30 @@ dhash=3A2E0E0E4E6F6F75
 phash=D8C82762273B9E4C
 whash=D6D393D20263C6E4
 """
+
+
+def current_fingerprint_fields() -> dict[str, str]:
+    return {
+        "fingerprint_spec_version": FINGERPRINT_SCHEMA_VERSION,
+        "fingerprint_schema_version": FINGERPRINT_SCHEMA_VERSION,
+        "normalization_version": NORMALIZATION_VERSION,
+        "algorithm_metadata_json": serialized_algorithm_metadata(),
+        "fingerprint_upgrade_status": "complete",
+    }
+
+
+def current_frame(index: int, timestamp: float, value: str) -> VideoFrameRecord:
+    return VideoFrameRecord(
+        index,
+        timestamp,
+        value,
+        value,
+        value,
+        fingerprint_spec_version=FINGERPRINT_SCHEMA_VERSION,
+        fingerprint_schema_version=FINGERPRINT_SCHEMA_VERSION,
+        normalization_version=NORMALIZATION_VERSION,
+        algorithm_metadata_json=serialized_algorithm_metadata(),
+    )
 
 
 def test_hash_manifest_parses_valid_blocks_and_isolates_bad_hex() -> None:
@@ -184,8 +213,8 @@ def test_unchanged_reference_video_skips_frame_regeneration(tmp_path: Path) -> N
     video_path.write_bytes(payload)
     analysis = VideoAnalysis(
         sha256=hashlib.sha256(payload).hexdigest(), file_size=len(payload),
-        probe=VideoProbe(3.0, 20, 20, "h264", "mp4", "{}"),
-        frames=(VideoFrameRecord(0, 0.0, "0" * 16, "0" * 16),),
+        probe=VideoProbe(3.0, 20, 20, "h264", "mp4", "{}", fps=8.0),
+        frames=(current_frame(0, 0.0, "0" * 16),),
         decode_seconds=0.1,
     )
     analyzer = Mock(return_value=analysis)
@@ -237,13 +266,14 @@ def _video_record(key: str, sha256: str) -> ArchiveVideoRecord:
         duration=3.0, width=20, height=20, codec_name="h264",
         container_name="mp4", metadata_json="{}", frame_interval=0.5,
         status="indexed", indexed_at="now",
+        **current_fingerprint_fields(),
     )
 
 
 def test_exact_video_and_hash_image_in_video_persist_raw_evidence(tmp_path: Path) -> None:
     database_path = tmp_path / "data" / "media_index.db"
     frames = tuple(
-        VideoFrameRecord(index, index * 0.5, f"{index:016x}", f"{index:016x}")
+        current_frame(index, index * 0.5, f"{index:016x}")
         for index in range(6)
     )
     with open_database(database_path) as connection:
@@ -252,6 +282,7 @@ def test_exact_video_and_hash_image_in_video_persist_raw_evidence(tmp_path: Path
             sha256="a" * 64, duration=3.0, width=20, height=20,
             codec_name="h264", container_name="mp4", metadata_json="{}",
             frame_interval=0.5, status="indexed", indexed_at="now",
+            **current_fingerprint_fields(),
         ), frames)
         upsert_archive_video(
             connection, _video_record("telegram-media/channel/videos/message_123.mp4", "a" * 64), frames
@@ -299,6 +330,7 @@ def test_hash_only_image_matches_archive_image_with_bitwise_distances(tmp_path: 
             object_key="telegram-media/c/photos/message_1.png", channel_name="c",
             message_id=1, sha256="b" * 64, phash="0000000000000003",
             dhash="0000000000000001", status="indexed",
+            **current_fingerprint_fields(),
         ))
     summary = match_extended_database(database_path)
     with open_database(database_path) as connection:
@@ -333,8 +365,8 @@ def test_b2_video_resume_skips_unchanged_object_without_download(tmp_path: Path)
     )
     analysis = VideoAnalysis(
         sha256="a" * 64, file_size=len(data),
-        probe=VideoProbe(3.0, 20, 20, "h264", "mp4", "{}"),
-        frames=(VideoFrameRecord(0, 0.0, "0" * 16, "0" * 16),),
+        probe=VideoProbe(3.0, 20, 20, "h264", "mp4", "{}", fps=8.0),
+        frames=(current_frame(0, 0.0, "0" * 16),),
         decode_seconds=0.2,
     )
     analyzer = Mock(return_value=analysis)
@@ -371,12 +403,17 @@ def test_additive_migration_preserves_legacy_image_rows_and_is_idempotent(tmp_pa
     connection.close()
 
     with open_database(database_path) as migrated:
-        assert migrated.execute("SELECT COUNT(*) FROM schema_migrations").fetchone()[0] == 1
+        assert [row[0] for row in migrated.execute(
+            "SELECT version FROM schema_migrations ORDER BY version"
+        )] == [1, 2, 3, 4, 5, 6, 7, 8]
     with open_database(database_path) as migrated_again:
         row = migrated_again.execute(
             "SELECT * FROM media_objects WHERE object_key = 'legacy/image.png'"
         ).fetchone()
-        assert migrated_again.execute("SELECT COUNT(*) FROM schema_migrations").fetchone()[0] == 1
+        assert [row[0] for row in migrated_again.execute(
+            "SELECT version FROM schema_migrations ORDER BY version"
+        )] == [1, 2, 3, 4, 5, 6, 7, 8]
 
     assert row["id"] == legacy_id
     assert row["sha256"] == "a" * 64
+    assert row["fingerprint_upgrade_status"] == "pending"

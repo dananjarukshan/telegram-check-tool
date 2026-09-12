@@ -66,6 +66,7 @@ class ReportExportSummary:
     review_perceptual_matches: int
     matched_references: int
     channels_with_matches: int
+    reference_summary_report: Path | None = None
 
     @property
     def similar_matches(self) -> int:
@@ -122,6 +123,17 @@ def export_match_reports(
 ) -> ReportExportSummary:
     """Export all currently persisted matches without accessing B2."""
     with open_database(database_path) as connection:
+        fingerprint_run = connection.execute(
+            """
+            SELECT * FROM fingerprint_match_runs
+            WHERE finished_at IS NOT NULL AND interrupted = 0
+            ORDER BY id DESC LIMIT 1
+            """
+        ).fetchone()
+        if fingerprint_run is not None:
+            return _export_fingerprint_reports(
+                connection, fingerprint_run, Path(report_dir)
+            )
         source_rows = get_match_report_rows(connection)
         extended_rows = get_extended_match_report_rows(connection)
 
@@ -292,3 +304,252 @@ def export_match_reports(
         matched_references=len(matched_references),
         channels_with_matches=len(channels),
     )
+
+
+FINGERPRINT_DETAILED_COLUMNS = (
+    "case_id", "reference_id", "reference_label", "reference_filename",
+    "match_category", "channel",
+    "B2_object_key", "message_id", "media_type", "video_timestamp",
+    "video_start_timestamp", "video_end_timestamp", "sha256_exact",
+    "phash_distance", "dhash_distance", "whash_distance", "ahash_distance",
+    "aspect_ratio_difference", "crop_match", "embedding_similarity",
+    "final_score", "matched_reference_frames", "total_reference_frames",
+    "per_frame_evidence", "evidence_summary",
+)
+
+FINGERPRINT_CHANNEL_COLUMNS = (
+    "reference_id", "reference_label", "channel", "matching_media_count", "exact_match_count",
+    "confident_visual_match_count", "review_candidate_count",
+)
+
+REFERENCE_SUMMARY_COLUMNS = (
+    "case_id", "reference_id", "reference_label", "reference_filename",
+    "reference_kind", "final_category",
+    "confident_match_count", "review_candidate_count",
+    "closest_phash_candidate", "closest_dhash_candidate",
+    "closest_candidate_phash_distance", "closest_candidate_dhash_distance",
+    "archive_has_phash", "archive_has_dhash", "archive_has_whash",
+    "archive_has_ahash", "video_frames_searched", "crop_hashes_available",
+    "embeddings_available", "diagnostic",
+    "index_coverage_complete", "index_coverage_details",
+)
+
+
+def _export_fingerprint_reports(
+    connection, run, destination_dir: Path
+) -> ReportExportSummary:
+    """Export the latest complete package match run with all raw evidence."""
+    run_id = int(run["id"])
+    results = connection.execute(
+        "SELECT * FROM fingerprint_match_results WHERE run_id = ? ORDER BY reference_id, channel, object_key, match_category",
+        (run_id,),
+    ).fetchall()
+    diagnostics = connection.execute(
+        "SELECT * FROM fingerprint_no_match_diagnostics WHERE run_id = ?",
+        (run_id,),
+    ).fetchall()
+    package_id = int(run["package_id"])
+    package = connection.execute(
+        "SELECT * FROM fingerprint_packages WHERE id = ?", (package_id,)
+    ).fetchone()
+    customer_case = connection.execute(
+        "SELECT * FROM customer_cases WHERE package_id = ?", (package_id,)
+    ).fetchone()
+    case_id = "" if customer_case is None else str(customer_case["case_id"])
+    image_references = connection.execute(
+        "SELECT reference_id, reference_label, filename FROM package_image_references WHERE package_id = ?",
+        (package_id,),
+    ).fetchall()
+    video_references = connection.execute(
+        "SELECT reference_id, reference_label, filename FROM package_video_references WHERE package_id = ?",
+        (package_id,),
+    ).fetchall()
+
+    detailed_rows = [
+        {
+            "case_id": case_id,
+            "reference_id": row["reference_id"],
+            "reference_label": row["reference_label"],
+            "reference_filename": row["reference_filename"],
+            "match_category": row["match_category"],
+            "channel": "" if row["channel"] is None else row["channel"],
+            "B2_object_key": "" if row["object_key"] is None else row["object_key"],
+            "message_id": "" if row["message_id"] is None else row["message_id"],
+            "media_type": "" if row["archive_media_type"] is None else row["archive_media_type"],
+            "video_timestamp": _csv_value(row["video_timestamp"]),
+            "video_start_timestamp": _csv_value(row["video_start_timestamp"]),
+            "video_end_timestamp": _csv_value(row["video_end_timestamp"]),
+            "sha256_exact": (
+                "" if row["sha256_exact"] is None
+                else ("yes" if row["sha256_exact"] else "no")
+            ),
+            "phash_distance": _csv_value(row["phash_distance"]),
+            "dhash_distance": _csv_value(row["dhash_distance"]),
+            "whash_distance": _csv_value(row["whash_distance"]),
+            "ahash_distance": _csv_value(row["ahash_distance"]),
+            "aspect_ratio_difference": _csv_value(row["aspect_ratio_difference"]),
+            "crop_match": _csv_value(row["crop_match"]),
+            "embedding_similarity": _csv_value(row["embedding_similarity"]),
+            "final_score": row["final_score"],
+            "matched_reference_frames": _csv_value(row["matched_reference_frames"]),
+            "total_reference_frames": _csv_value(row["total_reference_frames"]),
+            "per_frame_evidence": "" if row["per_frame_evidence_json"] is None else row["per_frame_evidence_json"],
+            "evidence_summary": row["evidence_summary"],
+        }
+        for row in results
+    ]
+
+    channel_totals: dict[tuple[str, str, str], dict[str, int]] = defaultdict(
+        lambda: {"matching": 0, "exact": 0, "confident": 0, "review": 0}
+    )
+    for row in results:
+        key = (
+            str(row["reference_id"]),
+            str(row["reference_label"]),
+            "" if row["channel"] is None else str(row["channel"]),
+        )
+        totals = channel_totals[key]
+        totals["matching"] += 1
+        category = str(row["match_category"])
+        if category in {"EXACT_FILE_MATCH", "EXACT_VIDEO_MATCH"}:
+            totals["exact"] += 1
+        elif category == "REVIEW_CANDIDATE":
+            totals["review"] += 1
+        else:
+            totals["confident"] += 1
+    channel_rows = [
+        {
+            "reference_id": reference_id,
+            "reference_label": reference_label,
+            "channel": channel,
+            "matching_media_count": totals["matching"],
+            "exact_match_count": totals["exact"],
+            "confident_visual_match_count": totals["confident"],
+            "review_candidate_count": totals["review"],
+        }
+        for (reference_id, reference_label, channel), totals in sorted(channel_totals.items())
+    ]
+
+    results_by_reference: dict[str, list] = defaultdict(list)
+    for row in results:
+        results_by_reference[str(row["reference_label"])].append(row)
+    diagnostic_by_reference = {
+        str(row["reference_label"]): row for row in diagnostics
+    }
+    strength = {
+        "EXACT_FILE_MATCH": 6, "EXACT_VIDEO_MATCH": 6,
+        "VERY_STRONG_VISUAL_MATCH": 5,
+        "STRONG_VISUAL_MATCH": 4, "CROPPED_OR_EDITED_MATCH": 3,
+        "IMAGE_FOUND_IN_VIDEO": 3, "VIDEO_CLIP_MATCH": 4,
+        "REVIEW_CANDIDATE": 1,
+    }
+    reference_rows = []
+    for kind, references in (("image", image_references), ("video", video_references)):
+        for reference in references:
+            reference_id = str(reference["reference_id"])
+            reference_label = str(reference["reference_label"])
+            matched = results_by_reference.get(reference_label, [])
+            categories = [str(row["match_category"]) for row in matched]
+            diagnostic = diagnostic_by_reference.get(reference_label)
+            final_category = (
+                max(categories, key=lambda value: strength.get(value, 0))
+                if categories and any(value != "REVIEW_CANDIDATE" for value in categories)
+                else "NO_CONFIDENT_MATCH"
+            )
+            reference_rows.append(
+                {
+                    "case_id": case_id,
+                    "reference_id": reference_id,
+                    "reference_label": reference_label,
+                    "reference_filename": reference["filename"],
+                    "reference_kind": kind,
+                    "final_category": final_category,
+                    "confident_match_count": sum(value != "REVIEW_CANDIDATE" for value in categories),
+                    "review_candidate_count": sum(value == "REVIEW_CANDIDATE" for value in categories),
+                    "closest_phash_candidate": _diagnostic_value(
+                        diagnostic, "closest_phash_candidate"
+                    ),
+                    "closest_dhash_candidate": _diagnostic_value(
+                        diagnostic, "closest_dhash_candidate"
+                    ),
+                    "closest_candidate_phash_distance": _diagnostic_value(diagnostic, "closest_phash_distance"),
+                    "closest_candidate_dhash_distance": _diagnostic_value(diagnostic, "closest_dhash_distance"),
+                    "archive_has_phash": _diagnostic_boolean(diagnostic, "archive_has_phash"),
+                    "archive_has_dhash": _diagnostic_boolean(diagnostic, "archive_has_dhash"),
+                    "archive_has_whash": _diagnostic_boolean(diagnostic, "archive_has_whash"),
+                    "archive_has_ahash": _diagnostic_boolean(diagnostic, "archive_has_ahash"),
+                    "video_frames_searched": _diagnostic_value(diagnostic, "video_frames_searched"),
+                    "crop_hashes_available": _diagnostic_boolean(diagnostic, "crop_hashes_available"),
+                    "embeddings_available": _diagnostic_boolean(diagnostic, "embeddings_available"),
+                    "diagnostic": "" if diagnostic is None else diagnostic["reason"],
+                    "index_coverage_complete": _diagnostic_boolean(
+                        diagnostic, "index_coverage_complete"
+                    ),
+                    "index_coverage_details": _diagnostic_value(
+                        diagnostic, "index_coverage_details_json"
+                    ),
+                }
+            )
+
+    detailed_path = destination_dir / "matches_detailed.csv"
+    channel_path = destination_dir / "channel_summary.csv"
+    reference_path = destination_dir / "reference_summary.csv"
+    summary_path = destination_dir / "run_summary.txt"
+    _write_csv(detailed_path, FINGERPRINT_DETAILED_COLUMNS, detailed_rows)
+    _write_csv(channel_path, FINGERPRINT_CHANNEL_COLUMNS, channel_rows)
+    _write_csv(reference_path, REFERENCE_SUMMARY_COLUMNS, reference_rows)
+
+    exact = sum(
+        row["match_category"] in {"EXACT_FILE_MATCH", "EXACT_VIDEO_MATCH"}
+        for row in results
+    )
+    review = sum(row["match_category"] == "REVIEW_CANDIDATE" for row in results)
+    confident = len(results) - review
+    channels = {str(row["channel"]) for row in results if row["channel"]}
+    matched_references = {
+        str(row["reference_label"]) for row in results
+        if row["match_category"] != "REVIEW_CANDIDATE"
+    }
+
+    def write_summary(handle: TextIO) -> None:
+        handle.write("Fingerprint package matching run\n")
+        handle.write(f"Case ID: {case_id}\n")
+        handle.write(f"Run ID: {run_id}\n")
+        handle.write(f"Fingerprint schema version: {package['fingerprint_schema_version']}\n")
+        handle.write(f"Normalization version: {package['normalization_version']}\n")
+        handle.write(f"Reference images: {len(image_references)}\n")
+        handle.write(f"Reference videos: {len(video_references)}\n")
+        handle.write(f"Archive images searched: {run['archive_images_searched']}\n")
+        handle.write(f"Archive video frames searched: {run['archive_video_frames_searched']}\n")
+        handle.write(f"Total result rows: {len(results)}\n")
+        handle.write(f"Exact file matches: {exact}\n")
+        handle.write(f"Confident matches: {confident}\n")
+        handle.write(f"Review candidates: {review}\n")
+        handle.write(f"References with no confident match: {len(diagnostics)}\n")
+        handle.write(f"Channels containing matches: {len(channels)}\n")
+
+    _atomic_text_file(summary_path, write_summary, newline="\n")
+    return ReportExportSummary(
+        detailed_report=detailed_path,
+        channel_summary_report=channel_path,
+        run_summary_report=summary_path,
+        total_matches=len(results),
+        exact_matches=exact,
+        strong_perceptual_matches=confident - exact,
+        review_perceptual_matches=review,
+        matched_references=len(matched_references),
+        channels_with_matches=len(channels),
+        reference_summary_report=reference_path,
+    )
+
+
+def _csv_value(value: object) -> object:
+    return "" if value is None else value
+
+
+def _diagnostic_value(row, field: str) -> object:
+    return "" if row is None or row[field] is None else row[field]
+
+
+def _diagnostic_boolean(row, field: str) -> str:
+    return "" if row is None else ("yes" if row[field] else "no")

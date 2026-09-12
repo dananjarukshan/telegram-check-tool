@@ -9,13 +9,18 @@ from threading import Event
 
 from app.b2_client import B2Error, validate_b2_configuration
 from app.config import AppConfig, load_config
+from app.continuous_index import (
+    ContinuousCycleSummary,
+    ContinuousIndexSummary,
+    continuous_index,
+)
 from app.main import _graceful_shutdown_signals
 from app.matcher import MatchThresholds
 from app.orchestrator import RunAllSummary, rotating_run_logger, run_all_pipeline
 
 
 RENDER_PERSISTENT_ROOT = Path("/var/data")
-TEMP_FILE_PATTERNS = ("b2_image_*", "b2_video_*")
+TEMP_FILE_PATTERNS = ("b2_image_*", "b2_video_*", "b2_case_*")
 
 
 class WorkerConfigurationError(ValueError):
@@ -112,6 +117,7 @@ def run_render_worker(
     stop_event: Event | None = None,
     persistent_root: str | Path | None = None,
     pipeline: Callable[..., RunAllSummary] = run_all_pipeline,
+    continuous_runner: Callable[..., ContinuousIndexSummary] = continuous_index,
     output: Callable[[str], None] = _stdout,
 ) -> int:
     """Idle safely or run/resume one workload according to ``RUN_MODE``."""
@@ -152,6 +158,73 @@ def run_render_worker(
         )
         if not shutdown_event.is_set():
             _idle_until_shutdown(shutdown_event)
+        _emit_worker_message(config, "Worker shutdown complete.", output)
+        return 0
+
+    if config.continuous_mode:
+        _emit_worker_message(
+            config,
+            "Continuous B2 index enabled: "
+            f"interval={config.b2_scan_interval_minutes:g} minutes, "
+            f"image_workers={config.image_workers}, "
+            f"video_workers={config.video_workers}",
+            output,
+        )
+
+        def report_cycle(cycle: ContinuousCycleSummary) -> None:
+            _emit_worker_message(
+                config,
+                "Continuous index cycle complete: "
+                f"cycle={cycle.cycle_number}, "
+                f"objects_discovered={cycle.objects_discovered}, "
+                f"objects_already_indexed={cycle.objects_already_indexed}, "
+                f"new_images={cycle.new_images_indexed}, "
+                f"new_videos={cycle.new_videos_indexed}, "
+                f"case_packages_imported={0 if cycle.case_inbox is None else cycle.case_inbox.imported_packages}, "
+                f"active_cases_processed={len(cycle.case_processing)}, "
+                f"gb_downloaded={cycle.gigabytes_downloaded:.6f}, "
+                f"failures={cycle.failures}, "
+                f"rate={cycle.objects_per_second:.2f}/sec",
+                output,
+            )
+
+        try:
+            continuous_summary = continuous_runner(
+                config,
+                stop_event=shutdown_event,
+                cycle_callback=report_cycle,
+            )
+        except KeyboardInterrupt:
+            shutdown_event.set()
+            _emit_worker_message(
+                config,
+                "Shutdown requested; committed index checkpoints were preserved.",
+                output,
+            )
+            return 0
+        except Exception:
+            _emit_worker_message(
+                config,
+                "FAILED: unexpected continuous index error; credentials were not displayed.",
+                output,
+            )
+            return 1
+        finally:
+            removed, cleanup_failures = cleanup_stale_temporary_media(config.temp_dir)
+            if removed or cleanup_failures:
+                _emit_worker_message(
+                    config,
+                    "Shutdown temporary-media cleanup: "
+                    f"removed={removed}, failures={cleanup_failures}",
+                    output,
+                )
+        if continuous_summary.fatal_error is not None:
+            _emit_worker_message(
+                config,
+                f"FAILED: {continuous_summary.fatal_error}",
+                output,
+            )
+            return 1
         _emit_worker_message(config, "Worker shutdown complete.", output)
         return 0
 

@@ -271,8 +271,11 @@ def test_production_artifacts_use_worker_and_exclude_local_state() -> None:
     assert "numInstances: 1" in blueprint
     assert "maxShutdownDelaySeconds: 300" in blueprint
     assert "mountPath: /var/data" in blueprint
-    assert "- key: RUN_MODE\n        value: idle" in blueprint
-    assert "- key: VIDEO_FRAME_INTERVAL_SEC\n        value: \"0.5\"" in blueprint
+    assert "- key: RUN_MODE\n        value: full" in blueprint
+    assert "- key: CONTINUOUS_MODE\n        value: \"true\"" in blueprint
+    assert "- key: B2_SCAN_INTERVAL_MINUTES\n        value: \"10\"" in blueprint
+    assert "- key: IMAGE_WORKERS\n        value: \"1\"" in blueprint
+    assert "- key: VIDEO_FRAME_INTERVAL_SEC\n        value: \"0.25\"" in blueprint
     assert "- key: VIDEO_WORKERS\n        value: \"1\"" in blueprint
     for variable_name in (
         "B2_ENDPOINT_URL",

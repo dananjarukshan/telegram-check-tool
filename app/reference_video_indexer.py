@@ -16,6 +16,12 @@ from app.database import (
 )
 from app.hashing import calculate_sha256
 from app.video_processing import VideoAnalysis, analyze_video
+from app.fingerprint_spec import (
+    FINGERPRINT_SCHEMA_VERSION,
+    NORMALIZATION_VERSION,
+    serialized_algorithm_metadata,
+)
+from app.fingerprint_package import validate_runtime_compatibility
 
 
 SUPPORTED_VIDEO_EXTENSIONS = frozenset({".mp4", ".mov", ".mkv", ".webm"})
@@ -60,12 +66,13 @@ def index_reference_videos(
     reference_dir: str | Path,
     database_path: str | Path,
     *,
-    frame_interval: float = 0.5,
+    frame_interval: float = 0.25,
     stop_event: Event | None = None,
     analyzer: Callable[..., VideoAnalysis] = analyze_video,
 ) -> ReferenceVideoIndexSummary:
     if frame_interval <= 0:
         raise ValueError("frame_interval must be greater than zero")
+    validate_runtime_compatibility()
     root = Path(reference_dir)
     root.mkdir(parents=True, exist_ok=True)
     candidates = discover_reference_videos(root)
@@ -91,6 +98,7 @@ def index_reference_videos(
                     and str(existing["status"]).casefold() == "indexed"
                     and existing["sha256"] == sha256
                     and float(existing["frame_interval"]) == frame_interval
+                    and existing["fingerprint_upgrade_status"] == "complete"
                 ):
                     skipped += 1
                     continue
@@ -100,6 +108,10 @@ def index_reference_videos(
                 if not analysis.frames:
                     raise ValueError("no sampled frames were produced")
                 probe = analysis.probe
+                compatible = bool(
+                    probe.fps is not None
+                    and all(frame.whash is not None for frame in analysis.frames)
+                )
                 upsert_reference_video(
                     connection,
                     ReferenceVideoRecord(
@@ -111,6 +123,22 @@ def index_reference_videos(
                         metadata_json=probe.metadata_json,
                         frame_interval=frame_interval, status="indexed",
                         indexed_at=datetime.now(timezone.utc).isoformat(),
+                        fps=probe.fps,
+                        fingerprint_spec_version=(
+                            FINGERPRINT_SCHEMA_VERSION if compatible else None
+                        ),
+                        fingerprint_schema_version=(
+                            FINGERPRINT_SCHEMA_VERSION if compatible else None
+                        ),
+                        normalization_version=(
+                            NORMALIZATION_VERSION if compatible else None
+                        ),
+                        algorithm_metadata_json=(
+                            serialized_algorithm_metadata() if compatible else None
+                        ),
+                        fingerprint_upgrade_status=(
+                            "complete" if compatible else "pending"
+                        ),
                     ),
                     analysis.frames,
                 )

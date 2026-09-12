@@ -4,21 +4,36 @@ from __future__ import annotations
 
 import argparse
 import signal
+from dataclasses import replace
 from collections.abc import Sequence
 from contextlib import contextmanager
 from threading import Event
 
-from app.b2_client import B2Error, list_archive_objects
+from app.b2_client import B2Error, create_s3_client, list_archive_objects
 from app.b2_indexer import B2IndexSummary, index_b2_images
 from app.b2_video_indexer import B2VideoIndexSummary, index_b2_videos
 from app.config import AppConfig, load_config
+from app.case_results import export_case_results
+from app.case_service import case_stats, import_local_case, process_case
+from app.continuous_index import ContinuousCycleSummary, continuous_index
 from app.database import (
     get_latest_index_run, get_latest_video_index_run, get_reference_stats,
     open_database,
 )
 from app.extended_matcher import match_extended_database
 from app.hash_reference_importer import import_hash_references
+from app.fingerprint_package import (
+    FingerprintPackageError,
+    get_customer_case,
+    import_fingerprint_package,
+    list_customer_cases,
+    set_customer_case_active,
+)
+from app.fingerprint_self_test import run_fingerprint_self_test
+from app.fingerprint_spec import FINGERPRINT_SCHEMA_VERSION, NORMALIZATION_VERSION
+from app.index_upgrade import upgrade_image_index, upgrade_video_index
 from app.matcher import MatchThresholds, match_database
+from app.package_matcher import PackageMatchThresholds, match_fingerprint_package
 from app.orchestrator import run_all_pipeline
 from app.reference_indexer import index_reference_images
 from app.reference_video_indexer import index_reference_videos
@@ -55,6 +70,59 @@ def build_parser() -> argparse.ArgumentParser:
         type=_non_negative_integer,
         help="maximum pHash distance for a review candidate",
     )
+    match_parser.add_argument(
+        "--fingerprint-package",
+        help="path to generator reference_fingerprints.json (defaults to configuration)",
+    )
+    match_parser.add_argument(
+        "--legacy",
+        action="store_true",
+        help="use only direct-media/hash-manifest references for internal testing",
+    )
+    package_parser = subparsers.add_parser(
+        "import-fingerprint-package",
+        help="validate and import generator reference_fingerprints.json",
+    )
+    package_parser.add_argument("path", nargs="?")
+    import_case_parser = subparsers.add_parser(
+        "import-case",
+        help="validate and import generator reference_fingerprints.json",
+    )
+    import_case_parser.add_argument("path", nargs="?")
+    subparsers.add_parser("cases", help="list imported customer fingerprint cases")
+    subparsers.add_parser("list-cases", help="list imported customer fingerprint cases")
+    activate_parser = subparsers.add_parser(
+        "activate-case", help="activate an imported customer case"
+    )
+    activate_parser.add_argument("case_id")
+    enable_parser = subparsers.add_parser(
+        "enable-case", help="enable an imported customer case"
+    )
+    enable_parser.add_argument("case_id")
+    deactivate_parser = subparsers.add_parser(
+        "deactivate-case", help="deactivate a customer case without deleting it"
+    )
+    deactivate_parser.add_argument("case_id")
+    disable_parser = subparsers.add_parser(
+        "disable-case", help="disable a customer case without deleting it"
+    )
+    disable_parser.add_argument("case_id")
+    match_case_parser = subparsers.add_parser(
+        "match-case", help="match one active customer case against the persistent index"
+    )
+    match_case_parser.add_argument("case_id")
+    case_stats_parser = subparsers.add_parser(
+        "case-stats", help="show persistent comparison, match, and copy totals"
+    )
+    case_stats_parser.add_argument("case_id")
+    export_case_parser = subparsers.add_parser(
+        "export-case", help="regenerate one case's metadata and reports"
+    )
+    export_case_parser.add_argument("case_id")
+    subparsers.add_parser(
+        "fingerprint-self-test",
+        help="verify the shared canonical pHash/dHash/wHash/aHash/crop vector",
+    )
     subparsers.add_parser(
         "export-reports", help="export CSV and text reports from stored matches"
     )
@@ -80,6 +148,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="list candidates without downloading or indexing them",
     )
     subparsers.add_parser("index-stats", help="show the latest B2 index-run stats")
+    upgrade_parser = subparsers.add_parser(
+        "upgrade-image-index",
+        help="incrementally add compatible fingerprints to unchanged legacy B2 images",
+    )
+    upgrade_parser.add_argument("--limit", type=_positive_integer)
+    upgrade_parser.add_argument("--dry-run", action="store_true")
     video_parser = subparsers.add_parser(
         "index-b2-videos", help="index changed B2 videos into the local database"
     )
@@ -88,6 +162,21 @@ def build_parser() -> argparse.ArgumentParser:
     video_parser.add_argument("--dry-run", action="store_true")
     subparsers.add_parser(
         "video-index-stats", help="show the latest B2 video index-run stats"
+    )
+    video_upgrade_parser = subparsers.add_parser(
+        "upgrade-video-index",
+        help="incrementally add compatible wHash frame fingerprints to legacy videos",
+    )
+    video_upgrade_parser.add_argument("--limit", type=_positive_integer)
+    video_upgrade_parser.add_argument("--dry-run", action="store_true")
+    continuous_parser = subparsers.add_parser(
+        "continuous-index",
+        help="index historical B2 media, then poll for new or changed objects",
+    )
+    continuous_parser.add_argument(
+        "--limit",
+        type=_positive_integer,
+        help="maximum changed images and videos per polling cycle",
     )
     run_all_parser = subparsers.add_parser(
         "run-all", help="run reference indexing, B2 indexing, matching, and reports"
@@ -205,9 +294,46 @@ def match_images(
     *,
     phash_strong_max: int | None = None,
     phash_review_max: int | None = None,
+    fingerprint_package: str | None = None,
+    legacy: bool = False,
 ) -> int:
     """Run the provider-independent matching pass against the local index."""
     config.create_directories()
+    package_path = (
+        config.reference_fingerprints_path
+        if fingerprint_package is None else config.project_root / fingerprint_package
+    ).resolve(strict=False)
+    if not legacy and package_path.is_file():
+        try:
+            imported = import_fingerprint_package(package_path, config.database_path)
+            package_thresholds = PackageMatchThresholds.from_config(config)
+            if phash_strong_max is not None:
+                package_thresholds = replace(
+                    package_thresholds, phash_strong_max=phash_strong_max
+                )
+            if phash_review_max is not None:
+                package_thresholds = replace(
+                    package_thresholds, phash_review_max=phash_review_max
+                )
+            summary = match_fingerprint_package(
+                config.database_path, imported.package_id, package_thresholds
+            )
+        except (FingerprintPackageError, ValueError) as error:
+            print(f"Fingerprint package search rejected: {error}")
+            return 2
+        print(f"Fingerprint package images: {summary.image_references}")
+        print(f"Case ID: {imported.case_id}")
+        print(f"Fingerprint package videos: {summary.video_references}")
+        print(f"Archive images searched: {summary.archive_images}")
+        print(f"Archive video frames searched: {summary.archive_video_frames}")
+        print(f"Exact file matches: {summary.exact_matches}")
+        print(f"Confident visual matches: {summary.confident_matches}")
+        print(f"Review candidates: {summary.review_candidates}")
+        print(f"References with no confident match: {summary.no_confident_matches}")
+        return 130 if summary.interrupted else 0
+    if fingerprint_package is not None and not package_path.is_file():
+        print(f"Fingerprint package not found: {package_path}")
+        return 2
     try:
         thresholds = MatchThresholds(
             phash_strong_max=(
@@ -269,8 +395,176 @@ def export_reports_command(config: AppConfig) -> int:
     print(f"Detailed matches: {summary.detailed_report}")
     print(f"Channel summary: {summary.channel_summary_report}")
     print(f"Run summary: {summary.run_summary_report}")
+    if summary.reference_summary_report is not None:
+        print(f"Reference summary: {summary.reference_summary_report}")
     print(f"Total matches exported: {summary.total_matches}")
     return 0
+
+
+def import_fingerprint_package_command(
+    config: AppConfig, path_value: str | None
+) -> int:
+    path = (
+        config.reference_fingerprints_path
+        if path_value is None else (config.project_root / path_value).resolve(strict=False)
+    )
+    try:
+        summary, processed = import_local_case(
+            config, path, client=_case_client(config)
+        )
+    except (B2Error, FingerprintPackageError, ValueError) as error:
+        print(f"Fingerprint package rejected: {error}")
+        return 2
+    print(f"Package ID: {summary.package_id}")
+    print(f"Case ID: {summary.case_id}")
+    print(f"Reference images imported: {summary.images}")
+    print(f"Reference videos imported: {summary.videos}")
+    print(f"Reference video frames imported: {summary.video_frames}")
+    print(f"Unchanged package: {'Yes' if summary.unchanged else 'No'}")
+    print(f"Archive objects compared: {processed.comparisons}")
+    print(f"Case matches stored: {processed.new_matches}")
+    print(f"Original media copied: {processed.copied_media}")
+    print(f"Case results: {processed.reports.result_dir}")
+    return 0
+
+
+def list_cases_command(config: AppConfig) -> int:
+    cases = list_customer_cases(config.database_path)
+    if not cases:
+        print("No customer cases imported.")
+        return 0
+    for customer_case in cases:
+        print(
+            f"{customer_case['case_id']} | "
+            f"active={'yes' if customer_case['active'] else 'no'} | "
+            f"status={customer_case['status']} | "
+            f"package={customer_case['package_filename']} | "
+            f"sha256={customer_case['package_sha256']} | "
+            f"images={customer_case['image_reference_count']} | "
+            f"videos={customer_case['video_reference_count']} | "
+            f"imported_at={customer_case['imported_at']}"
+        )
+    return 0
+
+
+def set_case_active_command(
+    config: AppConfig, case_id: str, *, active: bool
+) -> int:
+    normalized = case_id.strip().upper()
+    if not set_customer_case_active(
+        config.database_path, normalized, active=active
+    ):
+        print(f"Customer case not found: {normalized}")
+        return 2
+    print(f"Customer case {normalized} {'activated' if active else 'deactivated'}.")
+    if active:
+        try:
+            processed = process_case(config, normalized, client=_case_client(config))
+        except (B2Error, FingerprintPackageError, ValueError) as error:
+            print(f"Customer case activation search failed: {error}")
+            return 1
+        print(f"Archive objects compared: {processed.comparisons}")
+    return 0
+
+
+def match_case_command(config: AppConfig, case_id: str) -> int:
+    normalized = case_id.strip().upper()
+    customer_case = get_customer_case(config.database_path, normalized)
+    if customer_case is None:
+        print(f"Customer case not found: {normalized}")
+        return 2
+    if not customer_case["active"]:
+        print(f"Customer case is inactive: {normalized}")
+        return 2
+    try:
+        processed = process_case(
+            config, normalized, client=_case_client(config)
+        )
+    except (B2Error, FingerprintPackageError, ValueError) as error:
+        print(f"Customer case search rejected: {error}")
+        return 2
+    print(f"Case ID: {normalized}")
+    print(f"Archive objects compared: {processed.comparisons}")
+    print(f"New result rows: {processed.new_matches}")
+    print(f"Original media copied: {processed.copied_media}")
+    print(f"Total current matches: {processed.reports.total_matches}")
+    return (
+        130
+        if processed.match_run is not None and processed.match_run.interrupted
+        else 0
+    )
+
+
+def case_stats_command(config: AppConfig, case_id: str) -> int:
+    stats = case_stats(config.database_path, case_id)
+    if stats is None:
+        print(f"Customer case not found: {case_id.strip().upper()}")
+        return 2
+    print(f"Case ID: {stats['case_id']}")
+    print(f"Status: {stats['status']}")
+    print(f"Active: {'Yes' if stats['active'] else 'No'}")
+    print(f"Archive comparisons: {stats['comparisons']}")
+    print(f"Current matches: {stats['matches']}")
+    print(f"Copied original media: {stats['copied_media']}")
+    for category, count in sorted(stats["match_categories"].items()):
+        print(f"{category}: {count}")
+    return 0
+
+
+def export_case_command(config: AppConfig, case_id: str) -> int:
+    try:
+        summary = export_case_results(
+            config, case_id, client=_case_client(config)
+        )
+    except (B2Error, ValueError) as error:
+        print(f"Case export failed: {error}")
+        return 2
+    print(f"Case ID: {summary.case_id}")
+    print(f"Detailed matches: {summary.detailed_report}")
+    print(f"Channel summary: {summary.channel_summary_report}")
+    print(f"Reference summary: {summary.reference_summary_report}")
+    print(f"Match summary: {summary.match_summary_report}")
+    print(f"Run summary: {summary.run_summary_report}")
+    print(f"Metadata files: {summary.metadata_files}")
+    return 0
+
+
+def _case_client(config: AppConfig):
+    return create_s3_client(config) if config.b2_configured else None
+
+
+def fingerprint_self_test_command() -> int:
+    result = run_fingerprint_self_test()
+    if result.passed:
+        print("FINGERPRINT SELF TEST PASSED")
+        print(f"Checks completed: {len(result.checks)}")
+        return 0
+    print("FINGERPRINT SELF TEST FAILED")
+    print(result.error)
+    return 1
+
+
+def upgrade_index_command(
+    config: AppConfig, *, media_type: str, limit: int | None, dry_run: bool
+) -> int:
+    try:
+        summary = (
+            upgrade_image_index(config, limit=limit, dry_run=dry_run)
+            if media_type == "image"
+            else upgrade_video_index(config, limit=limit, dry_run=dry_run)
+        )
+    except (B2Error, FingerprintPackageError, ValueError) as error:
+        print(f"Fingerprint index upgrade failed: {error}")
+        return 1
+    for item in summary.would_process:
+        print(f"Would upgrade: {item.key} ({item.size} bytes)")
+    print(f"B2 objects scanned: {summary.scanned}")
+    print(f"Eligible unchanged {media_type} objects: {summary.eligible}")
+    print(f"Upgraded: {summary.upgraded}")
+    print(f"Already complete: {summary.skipped_unchanged}")
+    print(f"Errors: {summary.errors}")
+    print(f"Bytes processed: {summary.bytes_processed}")
+    return 130 if summary.interrupted else 0
 
 
 def test_b2_connection(config: AppConfig) -> int:
@@ -295,13 +589,19 @@ def test_b2_connection(config: AppConfig) -> int:
 
 def _print_b2_index_summary(summary: B2IndexSummary) -> None:
     print(f"B2 objects scanned: {summary.objects_scanned}")
+    print(f"Objects discovered: {summary.objects_scanned}")
     print(f"Total image objects seen: {summary.total_seen}")
     print(f"Indexed: {summary.indexed}")
     print(f"Skipped unchanged: {summary.skipped_unchanged}")
+    print(f"Objects already indexed: {summary.skipped_unchanged}")
+    print(f"New images indexed: {summary.indexed}")
     print(f"Errors: {summary.errors}")
     print(f"Bytes processed: {summary.bytes_processed}")
+    print(f"GB downloaded: {summary.bytes_processed / (1024 ** 3):.6f}")
     print(f"Elapsed time: {summary.elapsed_seconds:.2f} seconds")
     print(f"Images/sec: {summary.images_per_second:.2f}")
+    print(f"Fingerprint schema version: {FINGERPRINT_SCHEMA_VERSION}")
+    print(f"Normalization version: {NORMALIZATION_VERSION}")
 
 
 def index_b2_command(
@@ -319,7 +619,7 @@ def index_b2_command(
             workers=workers,
             dry_run=dry_run,
         )
-    except B2Error as error:
+    except (B2Error, FingerprintPackageError, ValueError) as error:
         print(f"B2 indexing failed: {error}")
         return 1
 
@@ -353,24 +653,37 @@ def print_index_stats(config: AppConfig) -> None:
     print(f"Total image objects seen: {stats['total_seen']}")
     print(f"Indexed: {stats['indexed']}")
     print(f"Skipped unchanged: {stats['skipped_unchanged']}")
+    print(f"Objects already indexed: {stats['skipped_unchanged']}")
+    print(f"Objects discovered: {stats['objects_scanned']}")
+    print(f"New images indexed: {stats['indexed']}")
     print(f"Errors: {stats['errors']}")
     print(f"Bytes processed: {stats['bytes_processed']}")
+    print(f"GB downloaded: {int(stats['bytes_processed']) / (1024 ** 3):.6f}")
     print(f"Elapsed time: {elapsed:.2f} seconds")
     print(f"Images/sec: {rate:.2f}")
     print(f"Dry run: {'Yes' if stats['dry_run'] else 'No'}")
     print(f"Interrupted: {'Yes' if stats['interrupted'] else 'No'}")
+    print(f"Fatal error: {stats['fatal_error'] or 'None'}")
+    print(f"Scan complete: {'Yes' if stats['scan_complete'] else 'No'}")
+    print(f"Fingerprint schema version: {FINGERPRINT_SCHEMA_VERSION}")
+    print(f"Normalization version: {NORMALIZATION_VERSION}")
 
 
 def _print_b2_video_index_summary(summary: B2VideoIndexSummary) -> None:
     print(f"B2 objects scanned: {summary.objects_scanned}")
     print(f"Total video objects seen: {summary.total_seen}")
     print(f"B2 videos indexed: {summary.indexed}")
+    print(f"New videos indexed: {summary.indexed}")
     print(f"Skipped unchanged videos: {summary.skipped_unchanged}")
+    print(f"Objects already indexed: {summary.skipped_unchanged}")
     print(f"Failures: {summary.errors}")
     print(f"B2 MB downloaded: {summary.megabytes_downloaded:.2f}")
+    print(f"GB downloaded: {summary.bytes_processed / (1024 ** 3):.6f}")
     print(f"Video decode/frame extraction time: {summary.decode_seconds:.2f} seconds")
     print(f"Elapsed time: {summary.elapsed_seconds:.2f} seconds")
     print(f"Video rate: {summary.videos_per_second:.2f} videos/sec")
+    print(f"Fingerprint schema version: {FINGERPRINT_SCHEMA_VERSION}")
+    print(f"Normalization version: {NORMALIZATION_VERSION}")
 
 
 def index_b2_videos_command(
@@ -380,7 +693,7 @@ def index_b2_videos_command(
         summary = index_b2_videos(
             config, limit=limit, workers=workers, dry_run=dry_run
         )
-    except B2Error as error:
+    except (B2Error, FingerprintPackageError, ValueError) as error:
         print(f"B2 video indexing failed: {error}")
         return 1
     if dry_run:
@@ -416,6 +729,63 @@ def print_video_index_stats(config: AppConfig) -> None:
     print(f"Video rate: {rate:.2f} videos/sec")
     print(f"Dry run: {'Yes' if stats['dry_run'] else 'No'}")
     print(f"Interrupted: {'Yes' if stats['interrupted'] else 'No'}")
+    print(f"Fatal error: {stats['fatal_error'] or 'None'}")
+    print(f"Scan complete: {'Yes' if stats['scan_complete'] else 'No'}")
+    print(f"Fingerprint schema version: {FINGERPRINT_SCHEMA_VERSION}")
+    print(f"Normalization version: {NORMALIZATION_VERSION}")
+
+
+def continuous_index_command(config: AppConfig, *, limit: int | None) -> int:
+    """Run the persistent polling index until interrupted or a fatal B2 error."""
+
+    stop_event = Event()
+
+    def report(cycle: ContinuousCycleSummary) -> None:
+        print(f"Continuous index cycle: {cycle.cycle_number}", flush=True)
+        print(f"Objects discovered: {cycle.objects_discovered}", flush=True)
+        print(
+            f"Objects already indexed: {cycle.objects_already_indexed}",
+            flush=True,
+        )
+        print(f"New images indexed: {cycle.new_images_indexed}", flush=True)
+        print(f"New videos indexed: {cycle.new_videos_indexed}", flush=True)
+        print(f"GB downloaded: {cycle.gigabytes_downloaded:.6f}", flush=True)
+        print(f"Failures: {cycle.failures}", flush=True)
+        if cycle.case_inbox is not None:
+            print(
+                "Case packages: "
+                f"imported={cycle.case_inbox.imported_packages}, "
+                f"unchanged={cycle.case_inbox.unchanged_packages}, "
+                f"rejected={cycle.case_inbox.rejected_packages}",
+                flush=True,
+            )
+        print(
+            f"Active cases processed: {len(cycle.case_processing)}",
+            flush=True,
+        )
+        print(f"Current rate: {cycle.objects_per_second:.2f} objects/sec", flush=True)
+        print(f"Fingerprint schema version: {FINGERPRINT_SCHEMA_VERSION}", flush=True)
+        print(f"Normalization version: {NORMALIZATION_VERSION}", flush=True)
+
+    try:
+        with _graceful_shutdown_signals(stop_event):
+            summary = continuous_index(
+                config,
+                limit=limit,
+                stop_event=stop_event,
+                cycle_callback=report,
+            )
+    except KeyboardInterrupt:
+        stop_event.set()
+        print("Continuous indexing interrupted; completed rows were preserved.")
+        return 130
+    except (B2Error, FingerprintPackageError, ValueError) as error:
+        print(f"Continuous B2 indexing failed: {error}")
+        return 1
+    if summary.fatal_error is not None:
+        print(f"Continuous B2 indexing stopped: {summary.fatal_error}")
+        return 1
+    return 130 if summary.interrupted else 0
 
 
 @contextmanager
@@ -499,11 +869,37 @@ def main(argv: Sequence[str] | None = None) -> int:
         print_reference_stats(config)
         return 0
 
+    if args.command in ("import-fingerprint-package", "import-case"):
+        return import_fingerprint_package_command(config, args.path)
+
+    if args.command in ("cases", "list-cases"):
+        return list_cases_command(config)
+
+    if args.command in ("activate-case", "enable-case"):
+        return set_case_active_command(config, args.case_id, active=True)
+
+    if args.command in ("deactivate-case", "disable-case"):
+        return set_case_active_command(config, args.case_id, active=False)
+
+    if args.command == "match-case":
+        return match_case_command(config, args.case_id)
+
+    if args.command == "case-stats":
+        return case_stats_command(config, args.case_id)
+
+    if args.command == "export-case":
+        return export_case_command(config, args.case_id)
+
+    if args.command == "fingerprint-self-test":
+        return fingerprint_self_test_command()
+
     if args.command == "match":
         return match_images(
             config,
             phash_strong_max=args.phash_strong_max,
             phash_review_max=args.phash_review_max,
+            fingerprint_package=args.fingerprint_package,
+            legacy=args.legacy,
         )
 
     if args.command == "export-reports":
@@ -524,6 +920,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         print_index_stats(config)
         return 0
 
+    if args.command == "upgrade-image-index":
+        return upgrade_index_command(
+            config, media_type="image", limit=args.limit, dry_run=args.dry_run
+        )
+
     if args.command == "index-b2-videos":
         return index_b2_videos_command(
             config, limit=args.limit, workers=args.workers, dry_run=args.dry_run
@@ -532,6 +933,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.command == "video-index-stats":
         print_video_index_stats(config)
         return 0
+
+    if args.command == "upgrade-video-index":
+        return upgrade_index_command(
+            config, media_type="video", limit=args.limit, dry_run=args.dry_run
+        )
+
+    if args.command == "continuous-index":
+        return continuous_index_command(config, limit=args.limit)
 
     if args.command == "run-all":
         return run_all_command(config, workers=args.workers)

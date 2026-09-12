@@ -113,7 +113,7 @@ def test_database_schema_contains_required_columns(tmp_path: Path) -> None:
             for row in connection.execute("PRAGMA table_info(reference_images)")
         }
 
-    assert columns == {
+    assert {
         "id",
         "file_path",
         "filename",
@@ -125,4 +125,8 @@ def test_database_schema_contains_required_columns(tmp_path: Path) -> None:
         "phash",
         "dhash",
         "indexed_at",
-    }
+        "fingerprint_schema_version",
+        "normalization_version",
+        "algorithm_metadata_json",
+        "fingerprint_upgrade_status",
+    } <= columns

@@ -11,7 +11,11 @@ services:
     maxShutdownDelaySeconds: 300
     envVars:
       - key: RUN_MODE
-        value: idle
+        value: full
+      - key: CONTINUOUS_MODE
+        value: "true"
+      - key: B2_SCAN_INTERVAL_MINUTES
+        value: "10"
       - key: B2_ENDPOINT_URL
         sync: false
       - key: B2_KEY_ID
@@ -22,6 +26,12 @@ services:
         sync: false
       - key: B2_ARCHIVE_PREFIX
         value: telegram-media/
+      - key: B2_CASE_INBOX_PREFIX
+        value: reference-cases/inbox/
+      - key: B2_CASE_RESULTS_PREFIX
+        value: case-results/
+      - key: COPY_REVIEW_CANDIDATES
+        value: "false"
       - key: DATA_DIR
         value: /var/data/data
       - key: REFERENCE_DIR
@@ -36,10 +46,10 @@ services:
         value: "6"
       - key: PHASH_REVIEW_MAX
         value: "10"
-      - key: B2_INDEX_WORKERS
-        value: "2"
+      - key: IMAGE_WORKERS
+        value: "1"
       - key: VIDEO_FRAME_INTERVAL_SEC
-        value: "0.5"
+        value: "0.25"
       - key: VIDEO_WORKERS
         value: "1"
       - key: VIDEO_FRAME_PHASH_MAX

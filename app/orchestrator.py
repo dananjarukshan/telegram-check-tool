@@ -16,10 +16,26 @@ from app.b2_client import B2Error, create_s3_client, validate_b2_configuration
 from app.b2_indexer import B2IndexProgress, B2IndexSummary, index_b2_images
 from app.b2_video_indexer import B2VideoIndexProgress, B2VideoIndexSummary, index_b2_videos
 from app.config import AppConfig
+from app.case_service import (
+    CaseInboxSummary,
+    CaseProcessingSummary,
+    poll_case_inbox,
+    process_all_active_cases,
+)
 from app.database import get_reference_stats, open_database
 from app.matcher import MatchProgress, MatchRunSummary, MatchThresholds, match_database
 from app.extended_matcher import ExtendedMatchSummary, match_extended_database
 from app.hash_reference_importer import HashReferenceImportSummary, import_hash_references
+from app.fingerprint_package import (
+    FingerprintPackageError,
+    import_fingerprint_package,
+    load_fingerprint_package,
+)
+from app.package_matcher import (
+    PackageMatchSummary,
+    PackageMatchThresholds,
+    match_fingerprint_package,
+)
 from app.reference_indexer import ReferenceIndexSummary, index_reference_images
 from app.reference_video_indexer import ReferenceVideoIndexSummary, index_reference_videos
 from app.reporting import ReportExportSummary, export_match_reports
@@ -47,6 +63,9 @@ class RunAllSummary:
     reference_videos: ReferenceVideoIndexSummary | None = None
     b2_videos: B2VideoIndexSummary | None = None
     extended_matches: ExtendedMatchSummary | None = None
+    package_matches: PackageMatchSummary | None = None
+    case_inbox: CaseInboxSummary | None = None
+    case_processing: tuple[CaseProcessingSummary, ...] = ()
 
     @property
     def succeeded(self) -> bool:
@@ -111,11 +130,13 @@ def run_all_pipeline(
     with rotating_run_logger(config.log_dir) as logger:
         try:
             validate_b2_configuration(config)
+            if config.reference_fingerprints_path.is_file():
+                load_fingerprint_package(config.reference_fingerprints_path)
             thresholds = MatchThresholds(
                 phash_strong_max=config.phash_strong_max,
                 phash_review_max=config.phash_review_max,
             )
-        except (B2Error, ValueError) as error:
+        except (B2Error, FingerprintPackageError, ValueError) as error:
             message = str(error)
             _emit(f"Configuration validation failed: {message}", logger, output)
             return RunAllSummary(
@@ -233,6 +254,7 @@ def run_all_pipeline(
                 f"Images indexed: {progress.indexed} | "
                 f"Skipped unchanged objects: {progress.skipped_unchanged} | "
                 f"Failures: {progress.errors} | "
+                f"GB downloaded: {progress.bytes_processed / (1024 ** 3):.6f} | "
                 f"Current processing rate: {progress.images_per_second:.2f} images/sec | "
                 f"Elapsed time: {progress.elapsed_seconds:.2f} seconds",
                 logger,
@@ -327,6 +349,23 @@ def run_all_pipeline(
                 b2_videos=b2_video_summary,
             )
 
+        _emit("Checking the B2 customer-case inbox...", logger, output)
+        case_inbox_summary = poll_case_inbox(
+            config, client=s3_client, stop_event=shutdown_event
+        )
+        case_processing = process_all_active_cases(
+            config, client=s3_client, stop_event=shutdown_event
+        )
+        _emit(
+            "Customer cases: "
+            f"packages_imported={case_inbox_summary.imported_packages}, "
+            f"packages_unchanged={case_inbox_summary.unchanged_packages}, "
+            f"packages_rejected={case_inbox_summary.rejected_packages}, "
+            f"active_cases_processed={len(case_processing)}",
+            logger,
+            output,
+        )
+
         _emit("Calculating exact and perceptual matches...", logger, output)
 
         def show_match_progress(progress: MatchProgress) -> None:
@@ -392,6 +431,54 @@ def run_all_pipeline(
                 extended_matches=extended_match_summary,
             )
 
+        package_match_summary: PackageMatchSummary | None = None
+        if config.reference_fingerprints_path.is_file():
+            _emit(
+                "Validating and matching reference_fingerprints.json...",
+                logger,
+                output,
+            )
+            try:
+                imported_package = import_fingerprint_package(
+                    config.reference_fingerprints_path, config.database_path
+                )
+                package_match_summary = match_fingerprint_package(
+                    config.database_path,
+                    imported_package.package_id,
+                    PackageMatchThresholds.from_config(config),
+                    stop_event=shutdown_event,
+                )
+            except (FingerprintPackageError, ValueError) as error:
+                message = str(error)
+                _emit(f"Fingerprint package search rejected: {message}", logger, output)
+                return RunAllSummary(
+                    reference_index=reference_summary, b2_index=b2_summary,
+                    matches=match_summary, reports=None,
+                    reference_images=reference_count,
+                    elapsed_seconds=time.perf_counter() - started,
+                    fatal_error=message, hash_references=hash_reference_summary,
+                    reference_videos=reference_video_summary,
+                    b2_videos=b2_video_summary,
+                    extended_matches=extended_match_summary,
+                )
+            if package_match_summary.interrupted or shutdown_event.is_set():
+                _emit(
+                    "Run interrupted during package matching; completed reference checkpoints were preserved.",
+                    logger,
+                    output,
+                )
+                return RunAllSummary(
+                    reference_index=reference_summary, b2_index=b2_summary,
+                    matches=match_summary, reports=None,
+                    reference_images=reference_count,
+                    elapsed_seconds=time.perf_counter() - started,
+                    interrupted=True, hash_references=hash_reference_summary,
+                    reference_videos=reference_video_summary,
+                    b2_videos=b2_video_summary,
+                    extended_matches=extended_match_summary,
+                    package_matches=package_match_summary,
+                )
+
         _emit("Generating match reports...", logger, output)
         report_summary = export_match_reports(config.database_path, config.report_dir)
         elapsed = time.perf_counter() - started
@@ -426,6 +513,15 @@ def run_all_pipeline(
             f"Hash-only images found in videos: {extended_match_summary.hash_image_in_video_matches}",
             f"Exact video matches: {extended_match_summary.exact_video_matches}",
             f"Perceptual video matches: {extended_match_summary.perceptual_video_matches}",
+            *(
+                (
+                    f"Package exact file matches: {package_match_summary.exact_matches}",
+                    f"Package confident matches: {package_match_summary.confident_matches}",
+                    f"Package review candidates: {package_match_summary.review_candidates}",
+                    f"Package references with no confident match: {package_match_summary.no_confident_matches}",
+                )
+                if package_match_summary is not None else ()
+            ),
             f"Channels containing matches: {report_summary.channels_with_matches}",
             f"Detailed report: {report_summary.detailed_report}",
             f"Channel summary report: {report_summary.channel_summary_report}",
@@ -446,4 +542,7 @@ def run_all_pipeline(
             reference_videos=reference_video_summary,
             b2_videos=b2_video_summary,
             extended_matches=extended_match_summary,
+            package_matches=package_match_summary,
+            case_inbox=case_inbox_summary,
+            case_processing=case_processing,
         )

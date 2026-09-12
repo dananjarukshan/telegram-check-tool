@@ -15,6 +15,11 @@ from app.database import (
 )
 from app.matcher import match_database
 from app.reporting import export_match_reports
+from app.fingerprint_spec import (
+    FINGERPRINT_SCHEMA_VERSION,
+    NORMALIZATION_VERSION,
+    serialized_algorithm_metadata,
+)
 
 
 ZERO_HASH = "0000000000000000"
@@ -36,6 +41,11 @@ def _seed_reference(database_path: Path) -> None:
                 phash=ZERO_HASH,
                 dhash=ZERO_HASH,
                 indexed_at=indexed_at,
+                fingerprint_spec_version=FINGERPRINT_SCHEMA_VERSION,
+                fingerprint_schema_version=FINGERPRINT_SCHEMA_VERSION,
+                normalization_version=NORMALIZATION_VERSION,
+                algorithm_metadata_json=serialized_algorithm_metadata(),
+                fingerprint_upgrade_status="complete",
             ),
         )
 
@@ -70,6 +80,11 @@ def _seed_media(
                 dhash=dhash,
                 status="INDEXED",
                 indexed_at=indexed_at,
+                fingerprint_spec_version=FINGERPRINT_SCHEMA_VERSION,
+                fingerprint_schema_version=FINGERPRINT_SCHEMA_VERSION,
+                normalization_version=NORMALIZATION_VERSION,
+                algorithm_metadata_json=serialized_algorithm_metadata(),
+                fingerprint_upgrade_status="complete",
             ),
         )
 

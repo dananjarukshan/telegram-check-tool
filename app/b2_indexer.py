@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 import tempfile
 import time
@@ -28,6 +29,7 @@ from app.b2_client import (
     validate_b2_configuration,
 )
 from app.config import AppConfig
+from app.b2_metadata import B2TelegramMetadata, read_b2_telegram_metadata
 from app.database import (
     MediaObjectRecord,
     finish_index_run,
@@ -38,6 +40,12 @@ from app.database import (
 )
 from app.hashing import analyze_image
 from app.reference_indexer import SUPPORTED_IMAGE_EXTENSIONS
+from app.fingerprint_package import load_fingerprint_package, validate_runtime_compatibility
+from app.fingerprint_spec import (
+    FINGERPRINT_SCHEMA_VERSION,
+    NORMALIZATION_VERSION,
+    serialized_algorithm_metadata,
+)
 
 
 MAX_ERROR_LENGTH = 200
@@ -86,6 +94,7 @@ class B2IndexProgress:
     skipped_unchanged: int
     errors: int
     elapsed_seconds: float
+    bytes_processed: int
 
     @property
     def images_per_second(self) -> float:
@@ -129,15 +138,47 @@ def is_unchanged_indexed_object(existing: Any, obj: B2ObjectInfo) -> bool:
     """Check resumability metadata without downloading object content."""
     if existing is None or str(existing["status"]).casefold() != "indexed":
         return False
-    current_etag = normalize_etag(obj.etag)
-    stored_etag = normalize_etag(existing["etag"])
     stored_size = existing["file_size"]
-    return (
-        current_etag is not None
-        and current_etag == stored_etag
-        and stored_size is not None
-        and int(stored_size) == obj.size
+    if stored_size is None or int(stored_size) != obj.size:
+        return False
+    current_version = (obj.version_id or "").strip() or None
+    stored_version = (existing["object_version_id"] or "").strip() or None
+    if current_version is not None:
+        return current_version == stored_version
+    current_etag = normalize_etag(obj.etag)
+    if current_etag is not None:
+        return current_etag == normalize_etag(existing["etag"])
+    current_modified = format_last_modified(obj.last_modified)
+    return current_modified is not None and current_modified == existing["last_modified"]
+
+
+def has_current_fingerprint(existing: Any) -> bool:
+    """Return whether a row is safe to reuse in the current compatibility index."""
+
+    return bool(
+        existing is not None
+        and existing["fingerprint_upgrade_status"] == "complete"
+        and existing["fingerprint_schema_version"] == FINGERPRINT_SCHEMA_VERSION
+        and existing["normalization_version"] == NORMALIZATION_VERSION
+        and existing["algorithm_metadata_json"] == serialized_algorithm_metadata()
     )
+
+
+def _source_fields(
+    obj: B2ObjectInfo, source: B2TelegramMetadata
+) -> dict[str, str | int | None]:
+    return {
+        "channel_name": source.channel_title or extract_channel_name(obj.key),
+        "channel_title": source.channel_title,
+        "message_id": source.message_id,
+        "object_version_id": source.object_version_id or obj.version_id,
+        "telegram_entity_id": source.telegram_entity_id,
+        "username": source.username,
+        "source_link": source.source_link,
+        "message_date": source.message_date,
+        "message_link": source.message_link,
+        "b2_metadata_json": source.b2_metadata_json,
+    }
 
 
 def _base_record(
@@ -146,17 +187,22 @@ def _base_record(
     status: str,
     indexed_at: str,
     error_message: str | None = None,
+    source: B2TelegramMetadata | None = None,
 ) -> MediaObjectRecord:
+    resolved_source = source or B2TelegramMetadata(
+        object_version_id=obj.version_id,
+        channel_title=extract_channel_name(obj.key),
+        message_id=extract_message_id(obj.key),
+    )
     return MediaObjectRecord(
         object_key=obj.key,
-        channel_name=extract_channel_name(obj.key),
-        message_id=extract_message_id(obj.key),
         file_size=obj.size,
         etag=normalize_etag(obj.etag),
         last_modified=format_last_modified(obj.last_modified),
         status=status,
         indexed_at=indexed_at,
         error_message=(error_message[:MAX_ERROR_LENGTH] if error_message else None),
+        **_source_fields(obj, resolved_source),
     )
 
 
@@ -188,8 +234,20 @@ def _download_and_hash(
     suffix = PurePosixPath(obj.key).suffix.lower()
     temporary_path: Path | None = None
     download_complete = False
+    source = B2TelegramMetadata(
+        object_version_id=obj.version_id,
+        channel_title=extract_channel_name(obj.key),
+        message_id=extract_message_id(obj.key),
+    )
 
     try:
+        source = read_b2_telegram_metadata(
+            client,
+            bucket_name,
+            obj,
+            fallback_channel_title=extract_channel_name(obj.key),
+            fallback_message_id=extract_message_id(obj.key),
+        )
         with tempfile.NamedTemporaryFile(
             dir=config.temp_dir,
             prefix="b2_image_",
@@ -204,8 +262,6 @@ def _download_and_hash(
         return ObjectIndexOutcome(
             record=MediaObjectRecord(
                 object_key=obj.key,
-                channel_name=extract_channel_name(obj.key),
-                message_id=extract_message_id(obj.key),
                 file_size=obj.size,
                 etag=normalize_etag(obj.etag),
                 last_modified=format_last_modified(obj.last_modified),
@@ -217,13 +273,40 @@ def _download_and_hash(
                 dhash=result.dhash,
                 status="indexed",
                 indexed_at=datetime.now(timezone.utc).isoformat(),
+                original_width=result.original_width,
+                original_height=result.original_height,
+                aspect_ratio=result.aspect_ratio,
+                whash=result.whash,
+                ahash=result.ahash,
+                crop_resistant_phash_json=json.dumps(
+                    result.crop_resistant_phash, separators=(",", ":")
+                ),
+                fingerprint_spec_version=result.fingerprint_spec_version,
+                fingerprint_schema_version=result.fingerprint_schema_version,
+                normalization_version=result.normalization_version,
+                algorithm_metadata_json=result.algorithm_metadata_json,
+                visual_embedding_json=(
+                    json.dumps(result.visual_embedding, separators=(",", ":"))
+                    if result.visual_embedding is not None else None
+                ),
+                fingerprint_upgrade_status="complete",
+                **_source_fields(obj, source),
             ),
             bytes_processed=result.file_size,
         )
     except (B2AuthenticationError, B2ConfigurationError, B2ConnectionError):
         raise
     except B2RequestError as error:
-        return _error_outcome(obj, str(error))
+        return ObjectIndexOutcome(
+            _base_record(
+                obj,
+                status="error",
+                indexed_at=datetime.now(timezone.utc).isoformat(),
+                error_message=str(error),
+                source=source,
+            ),
+            0,
+        )
     except (BotoCoreError, ClientError) as error:
         try:
             raise_safe_b2_error(error)
@@ -267,6 +350,9 @@ def index_b2_images(
     if progress_interval < 1:
         raise ValueError("progress_interval must be at least 1")
     validate_b2_configuration(config)
+    validate_runtime_compatibility()
+    if config.reference_fingerprints_path.is_file():
+        load_fingerprint_package(config.reference_fingerprints_path)
     config.create_directories()
 
     started_at = datetime.now(timezone.utc).isoformat()
@@ -279,6 +365,7 @@ def index_b2_images(
     bytes_processed = 0
     candidates = 0
     interrupted = False
+    scan_complete = True
     fatal_error: str | None = None
     would_process: list[B2ObjectInfo] = []
     executor: ThreadPoolExecutor | None = None
@@ -300,7 +387,8 @@ def index_b2_images(
                     indexed=indexed,
                     skipped_unchanged=skipped_unchanged,
                     errors=errors,
-                    elapsed_seconds=time.perf_counter() - started_timer,
+                elapsed_seconds=time.perf_counter() - started_timer,
+                bytes_processed=bytes_processed,
                 )
             )
         except Exception:
@@ -357,6 +445,7 @@ def index_b2_images(
             for obj in iter_archive_objects(config, client=s3_client):
                 if stop_requested():
                     interrupted = True
+                    scan_complete = False
                     break
                 objects_scanned += 1
                 if not is_supported_image_key(obj.key):
@@ -365,11 +454,12 @@ def index_b2_images(
                 total_seen += 1
 
                 existing = get_media_object(connection, obj.key)
-                if is_unchanged_indexed_object(existing, obj):
+                if is_unchanged_indexed_object(existing, obj) and has_current_fingerprint(existing):
                     skipped_unchanged += 1
                     emit_progress()
                     continue
                 if limit is not None and candidates >= limit:
+                    scan_complete = False
                     emit_progress()
                     break
                 candidates += 1
@@ -401,8 +491,10 @@ def index_b2_images(
                     break
         except KeyboardInterrupt:
             interrupted = True
+            scan_complete = False
         except B2Error as error:
             fatal_error = str(error)
+            scan_complete = False
         finally:
             if executor is not None:
                 for future in pending:
@@ -426,6 +518,11 @@ def index_b2_images(
                 errors=errors,
                 bytes_processed=bytes_processed,
                 elapsed_seconds=elapsed_seconds,
+                objects_scanned=objects_scanned,
+                fatal_error=fatal_error,
+                scan_complete=(
+                    scan_complete and not interrupted and fatal_error is None
+                ),
             )
             connection.commit()
 

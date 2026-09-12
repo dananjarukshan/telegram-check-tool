@@ -3,10 +3,17 @@
 from __future__ import annotations
 
 import sqlite3
+import json
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
+
+from app.fingerprint_spec import (
+    FINGERPRINT_SCHEMA_VERSION,
+    NORMALIZATION_VERSION,
+    serialized_algorithm_metadata,
+)
 
 
 REFERENCE_IMAGES_SCHEMA = """
@@ -93,7 +100,9 @@ CREATE TABLE IF NOT EXISTS index_runs (
     skipped_unchanged INTEGER NOT NULL DEFAULT 0,
     errors INTEGER NOT NULL DEFAULT 0,
     bytes_processed INTEGER NOT NULL DEFAULT 0,
-    elapsed_seconds REAL NOT NULL DEFAULT 0
+    elapsed_seconds REAL NOT NULL DEFAULT 0,
+    fatal_error TEXT,
+    scan_complete INTEGER NOT NULL DEFAULT 0 CHECK (scan_complete IN (0, 1))
 );
 """
 
@@ -222,10 +231,829 @@ CREATE TABLE IF NOT EXISTS video_index_runs (
     errors INTEGER NOT NULL DEFAULT 0,
     bytes_processed INTEGER NOT NULL DEFAULT 0,
     decode_seconds REAL NOT NULL DEFAULT 0,
-    elapsed_seconds REAL NOT NULL DEFAULT 0
+    elapsed_seconds REAL NOT NULL DEFAULT 0,
+    fatal_error TEXT,
+    scan_complete INTEGER NOT NULL DEFAULT 0 CHECK (scan_complete IN (0, 1))
 );
 INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (1, CURRENT_TIMESTAMP);
 """
+
+
+FINGERPRINT_PACKAGE_SCHEMA = """
+CREATE TABLE IF NOT EXISTS fingerprint_packages (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    source_path TEXT NOT NULL UNIQUE,
+    source_sha256 TEXT NOT NULL,
+    generator_version TEXT NOT NULL,
+    fingerprint_schema_version TEXT NOT NULL,
+    normalization_version TEXT NOT NULL,
+    algorithm_metadata_json TEXT NOT NULL,
+    library_versions_json TEXT NOT NULL,
+    embedding_settings_json TEXT NOT NULL,
+    include_original_filenames INTEGER NOT NULL CHECK (include_original_filenames IN (0, 1)),
+    imported_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS customer_cases (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    case_id TEXT NOT NULL UNIQUE,
+    package_id INTEGER NOT NULL UNIQUE,
+    package_filename TEXT NOT NULL,
+    package_sha256 TEXT NOT NULL,
+    imported_at TEXT NOT NULL,
+    active INTEGER NOT NULL DEFAULT 1 CHECK (active IN (0, 1)),
+    image_reference_count INTEGER NOT NULL DEFAULT 0,
+    video_reference_count INTEGER NOT NULL DEFAULT 0,
+    FOREIGN KEY (package_id) REFERENCES fingerprint_packages (id) ON DELETE RESTRICT
+);
+CREATE INDEX IF NOT EXISTS idx_customer_cases_active
+    ON customer_cases (active, case_id);
+CREATE TABLE IF NOT EXISTS package_image_references (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    package_id INTEGER NOT NULL,
+    reference_id TEXT NOT NULL,
+    reference_label TEXT NOT NULL,
+    original_filename TEXT,
+    filename TEXT NOT NULL,
+    sha256 TEXT,
+    width INTEGER NOT NULL,
+    height INTEGER NOT NULL,
+    aspect_ratio REAL NOT NULL,
+    phash TEXT NOT NULL,
+    dhash TEXT NOT NULL,
+    whash TEXT NOT NULL,
+    ahash TEXT NOT NULL,
+    crop_resistant_phash_json TEXT NOT NULL,
+    visual_embedding_json TEXT,
+    FOREIGN KEY (package_id) REFERENCES fingerprint_packages (id) ON DELETE CASCADE,
+    UNIQUE (package_id, reference_label)
+);
+CREATE INDEX IF NOT EXISTS idx_package_images_sha256
+    ON package_image_references (sha256);
+CREATE INDEX IF NOT EXISTS idx_package_images_phash
+    ON package_image_references (phash);
+CREATE TABLE IF NOT EXISTS package_video_references (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    package_id INTEGER NOT NULL,
+    reference_id TEXT NOT NULL,
+    reference_label TEXT NOT NULL,
+    original_filename TEXT,
+    filename TEXT NOT NULL,
+    sha256 TEXT,
+    duration REAL NOT NULL,
+    width INTEGER NOT NULL,
+    height INTEGER NOT NULL,
+    fps REAL NOT NULL,
+    frame_interval REAL NOT NULL,
+    FOREIGN KEY (package_id) REFERENCES fingerprint_packages (id) ON DELETE CASCADE,
+    UNIQUE (package_id, reference_label)
+);
+CREATE INDEX IF NOT EXISTS idx_package_videos_sha256
+    ON package_video_references (sha256);
+CREATE TABLE IF NOT EXISTS package_video_frames (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    package_video_id INTEGER NOT NULL,
+    frame_index INTEGER NOT NULL,
+    timestamp REAL NOT NULL,
+    phash TEXT NOT NULL,
+    dhash TEXT NOT NULL,
+    whash TEXT NOT NULL,
+    visual_embedding_json TEXT,
+    FOREIGN KEY (package_video_id) REFERENCES package_video_references (id) ON DELETE CASCADE,
+    UNIQUE (package_video_id, frame_index)
+);
+CREATE INDEX IF NOT EXISTS idx_package_video_frames_video
+    ON package_video_frames (package_video_id, frame_index);
+CREATE TABLE IF NOT EXISTS fingerprint_match_runs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    package_id INTEGER NOT NULL,
+    customer_case_id INTEGER,
+    started_at TEXT NOT NULL,
+    finished_at TEXT,
+    thresholds_json TEXT NOT NULL,
+    archive_images_searched INTEGER NOT NULL DEFAULT 0,
+    archive_video_frames_searched INTEGER NOT NULL DEFAULT 0,
+    interrupted INTEGER NOT NULL DEFAULT 0,
+    index_coverage_complete INTEGER NOT NULL DEFAULT 0 CHECK (index_coverage_complete IN (0, 1)),
+    index_coverage_details_json TEXT,
+    FOREIGN KEY (package_id) REFERENCES fingerprint_packages (id) ON DELETE CASCADE,
+    FOREIGN KEY (customer_case_id) REFERENCES customer_cases (id) ON DELETE RESTRICT
+);
+CREATE TABLE IF NOT EXISTS fingerprint_match_results (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id INTEGER NOT NULL,
+    reference_kind TEXT NOT NULL,
+    reference_id TEXT NOT NULL,
+    reference_label TEXT NOT NULL,
+    reference_filename TEXT NOT NULL,
+    match_category TEXT NOT NULL,
+    archive_media_type TEXT,
+    archive_id INTEGER,
+    channel TEXT,
+    object_key TEXT,
+    message_id INTEGER,
+    video_timestamp REAL,
+    video_start_timestamp REAL,
+    video_end_timestamp REAL,
+    sha256_exact INTEGER,
+    phash_distance INTEGER,
+    dhash_distance INTEGER,
+    whash_distance INTEGER,
+    ahash_distance INTEGER,
+    aspect_ratio_difference REAL,
+    crop_match REAL,
+    embedding_similarity REAL,
+    final_score REAL NOT NULL,
+    matched_reference_frames INTEGER,
+    total_reference_frames INTEGER,
+    per_frame_evidence_json TEXT,
+    evidence_summary TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    FOREIGN KEY (run_id) REFERENCES fingerprint_match_runs (id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_fingerprint_results_run_reference
+    ON fingerprint_match_results (run_id, reference_id);
+CREATE INDEX IF NOT EXISTS idx_fingerprint_results_category
+    ON fingerprint_match_results (match_category);
+CREATE TABLE IF NOT EXISTS fingerprint_no_match_diagnostics (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id INTEGER NOT NULL,
+    reference_kind TEXT NOT NULL,
+    reference_id TEXT NOT NULL,
+    reference_label TEXT NOT NULL,
+    reference_filename TEXT NOT NULL,
+    closest_phash_distance INTEGER,
+    closest_dhash_distance INTEGER,
+    closest_phash_candidate TEXT,
+    closest_dhash_candidate TEXT,
+    archive_has_phash INTEGER NOT NULL,
+    archive_has_dhash INTEGER NOT NULL,
+    archive_has_whash INTEGER NOT NULL,
+    archive_has_ahash INTEGER NOT NULL,
+    video_frames_searched INTEGER NOT NULL,
+    crop_hashes_available INTEGER NOT NULL,
+    embeddings_available INTEGER NOT NULL,
+    index_coverage_complete INTEGER NOT NULL DEFAULT 0 CHECK (index_coverage_complete IN (0, 1)),
+    index_coverage_details_json TEXT,
+    reason TEXT NOT NULL,
+    FOREIGN KEY (run_id) REFERENCES fingerprint_match_runs (id) ON DELETE CASCADE,
+    UNIQUE (run_id, reference_kind, reference_label)
+);
+CREATE TABLE IF NOT EXISTS fingerprint_hash_bands (
+    entity_type TEXT NOT NULL,
+    entity_id INTEGER NOT NULL,
+    hash_type TEXT NOT NULL,
+    hash_ordinal INTEGER NOT NULL DEFAULT 0,
+    band_index INTEGER NOT NULL,
+    band_value INTEGER NOT NULL,
+    PRIMARY KEY (entity_type, entity_id, hash_type, hash_ordinal, band_index)
+);
+CREATE INDEX IF NOT EXISTS idx_fingerprint_hash_bands_lookup
+    ON fingerprint_hash_bands (entity_type, hash_type, band_index, band_value);
+CREATE TABLE IF NOT EXISTS fingerprint_upgrade_runs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    media_type TEXT NOT NULL,
+    started_at TEXT NOT NULL,
+    finished_at TEXT,
+    scanned INTEGER NOT NULL DEFAULT 0,
+    upgraded INTEGER NOT NULL DEFAULT 0,
+    skipped_unchanged INTEGER NOT NULL DEFAULT 0,
+    errors INTEGER NOT NULL DEFAULT 0,
+    bytes_processed INTEGER NOT NULL DEFAULT 0,
+    interrupted INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS legacy_archive_video_frame_fingerprints (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    archive_video_id INTEGER NOT NULL,
+    frame_index INTEGER NOT NULL,
+    timestamp REAL NOT NULL,
+    phash TEXT NOT NULL,
+    dhash TEXT NOT NULL,
+    preserved_at TEXT NOT NULL,
+    FOREIGN KEY (archive_video_id) REFERENCES archive_videos (id) ON DELETE CASCADE,
+    UNIQUE (archive_video_id, frame_index)
+);
+"""
+
+
+CONTINUOUS_INDEX_SCHEMA = """
+CREATE TABLE IF NOT EXISTS continuous_index_cycles (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    started_at TEXT NOT NULL,
+    finished_at TEXT NOT NULL,
+    objects_discovered INTEGER NOT NULL DEFAULT 0,
+    objects_already_indexed INTEGER NOT NULL DEFAULT 0,
+    new_images_indexed INTEGER NOT NULL DEFAULT 0,
+    new_videos_indexed INTEGER NOT NULL DEFAULT 0,
+    bytes_downloaded INTEGER NOT NULL DEFAULT 0,
+    failures INTEGER NOT NULL DEFAULT 0,
+    elapsed_seconds REAL NOT NULL DEFAULT 0,
+    fingerprint_schema_version TEXT NOT NULL,
+    normalization_version TEXT NOT NULL,
+    algorithm_metadata_json TEXT NOT NULL
+);
+"""
+
+
+CASE_OPERATION_SCHEMA = """
+CREATE TABLE IF NOT EXISTS case_inbox_objects (
+    object_key TEXT PRIMARY KEY,
+    case_id TEXT NOT NULL,
+    remote_identity TEXT NOT NULL,
+    etag TEXT,
+    version_id TEXT,
+    file_size INTEGER NOT NULL CHECK (file_size >= 0),
+    package_sha256 TEXT,
+    package_id INTEGER,
+    status TEXT NOT NULL,
+    error_message TEXT,
+    checked_at TEXT NOT NULL,
+    imported_at TEXT,
+    FOREIGN KEY (package_id) REFERENCES fingerprint_packages (id) ON DELETE SET NULL
+);
+CREATE INDEX IF NOT EXISTS idx_case_inbox_identity
+    ON case_inbox_objects (object_key, remote_identity);
+
+CREATE TABLE IF NOT EXISTS case_archive_comparisons (
+    customer_case_id INTEGER NOT NULL,
+    archive_media_type TEXT NOT NULL CHECK (archive_media_type IN ('image', 'video')),
+    archive_id INTEGER NOT NULL,
+    archive_identity TEXT NOT NULL,
+    match_run_id INTEGER NOT NULL,
+    compared_at TEXT NOT NULL,
+    PRIMARY KEY (
+        customer_case_id, archive_media_type, archive_id, archive_identity
+    ),
+    FOREIGN KEY (customer_case_id) REFERENCES customer_cases (id) ON DELETE CASCADE,
+    FOREIGN KEY (match_run_id) REFERENCES fingerprint_match_runs (id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_case_comparisons_pending
+    ON case_archive_comparisons (customer_case_id, archive_media_type, archive_id);
+
+CREATE TABLE IF NOT EXISTS case_matches (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    match_id TEXT NOT NULL UNIQUE,
+    customer_case_id INTEGER NOT NULL,
+    match_run_id INTEGER NOT NULL,
+    reference_kind TEXT NOT NULL,
+    reference_id TEXT NOT NULL,
+    reference_label TEXT NOT NULL,
+    reference_filename TEXT NOT NULL,
+    match_category TEXT NOT NULL,
+    final_score REAL NOT NULL,
+    archive_media_type TEXT NOT NULL CHECK (archive_media_type IN ('image', 'video')),
+    archive_id INTEGER NOT NULL,
+    archive_identity TEXT NOT NULL,
+    source_b2_key TEXT NOT NULL,
+    result_b2_key TEXT,
+    metadata_b2_key TEXT NOT NULL,
+    metadata_uploaded INTEGER NOT NULL DEFAULT 0 CHECK (metadata_uploaded IN (0, 1)),
+    telegram_entity_id TEXT,
+    channel_name TEXT,
+    channel_title TEXT,
+    channel_username TEXT,
+    channel_link TEXT,
+    source_link TEXT,
+    message_id INTEGER,
+    message_date TEXT,
+    message_link TEXT,
+    media_type TEXT NOT NULL,
+    sha256_exact INTEGER,
+    phash_distance INTEGER,
+    dhash_distance INTEGER,
+    whash_distance INTEGER,
+    ahash_distance INTEGER,
+    crop_evidence TEXT,
+    video_timestamp REAL,
+    video_start REAL,
+    video_end REAL,
+    matched_frame_evidence_json TEXT,
+    evidence_summary TEXT NOT NULL,
+    copy_status TEXT NOT NULL DEFAULT 'pending',
+    is_current INTEGER NOT NULL DEFAULT 1 CHECK (is_current IN (0, 1)),
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    FOREIGN KEY (customer_case_id) REFERENCES customer_cases (id) ON DELETE CASCADE,
+    FOREIGN KEY (match_run_id) REFERENCES fingerprint_match_runs (id) ON DELETE CASCADE,
+    UNIQUE (
+        customer_case_id, reference_kind, reference_label,
+        archive_media_type, archive_id, archive_identity, match_category
+    )
+);
+CREATE INDEX IF NOT EXISTS idx_case_matches_case_current
+    ON case_matches (customer_case_id, is_current, match_category);
+CREATE INDEX IF NOT EXISTS idx_case_matches_source
+    ON case_matches (customer_case_id, source_b2_key, archive_identity);
+
+CREATE TABLE IF NOT EXISTS case_media_copies (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    customer_case_id INTEGER NOT NULL,
+    source_b2_key TEXT NOT NULL,
+    source_identity TEXT NOT NULL,
+    result_b2_key TEXT NOT NULL,
+    copy_status TEXT NOT NULL,
+    copied_at TEXT,
+    error_message TEXT,
+    updated_at TEXT NOT NULL,
+    FOREIGN KEY (customer_case_id) REFERENCES customer_cases (id) ON DELETE CASCADE,
+    UNIQUE (customer_case_id, source_b2_key, source_identity),
+    UNIQUE (customer_case_id, result_b2_key)
+);
+"""
+
+
+MIGRATION_COLUMNS: dict[str, tuple[tuple[str, str], ...]] = {
+    "reference_images": (
+        ("original_width", "INTEGER"), ("original_height", "INTEGER"),
+        ("aspect_ratio", "REAL"), ("whash", "TEXT"), ("ahash", "TEXT"),
+        ("crop_resistant_phash_json", "TEXT"),
+        ("fingerprint_spec_version", "TEXT"), ("fingerprint_schema_version", "TEXT"),
+        ("normalization_version", "TEXT"),
+        ("algorithm_metadata_json", "TEXT"),
+        ("visual_embedding_json", "TEXT"), ("embedding_model_sha256", "TEXT"),
+        ("fingerprint_upgrade_status", "TEXT NOT NULL DEFAULT 'pending'"),
+        ("legacy_phash", "TEXT"), ("legacy_dhash", "TEXT"),
+    ),
+    "media_objects": (
+        ("original_width", "INTEGER"), ("original_height", "INTEGER"),
+        ("aspect_ratio", "REAL"), ("whash", "TEXT"), ("ahash", "TEXT"),
+        ("crop_resistant_phash_json", "TEXT"),
+        ("fingerprint_spec_version", "TEXT"), ("fingerprint_schema_version", "TEXT"),
+        ("normalization_version", "TEXT"),
+        ("algorithm_metadata_json", "TEXT"),
+        ("visual_embedding_json", "TEXT"), ("embedding_model_sha256", "TEXT"),
+        ("fingerprint_upgrade_status", "TEXT NOT NULL DEFAULT 'pending'"),
+        ("fingerprint_upgrade_error", "TEXT"),
+        ("legacy_phash", "TEXT"), ("legacy_dhash", "TEXT"),
+        ("object_version_id", "TEXT"), ("telegram_entity_id", "TEXT"),
+        ("channel_title", "TEXT"), ("username", "TEXT"),
+        ("source_link", "TEXT"), ("message_date", "TEXT"),
+        ("message_link", "TEXT"), ("b2_metadata_json", "TEXT"),
+    ),
+    "reference_videos": (
+        ("fps", "REAL"), ("fingerprint_spec_version", "TEXT"),
+        ("fingerprint_schema_version", "TEXT"),
+        ("normalization_version", "TEXT"), ("algorithm_metadata_json", "TEXT"),
+        ("embedding_model_sha256", "TEXT"),
+        ("fingerprint_upgrade_status", "TEXT NOT NULL DEFAULT 'pending'"),
+    ),
+    "archive_videos": (
+        ("fps", "REAL"), ("fingerprint_spec_version", "TEXT"),
+        ("fingerprint_schema_version", "TEXT"),
+        ("normalization_version", "TEXT"), ("algorithm_metadata_json", "TEXT"),
+        ("embedding_model_sha256", "TEXT"),
+        ("fingerprint_upgrade_status", "TEXT NOT NULL DEFAULT 'pending'"),
+        ("fingerprint_upgrade_error", "TEXT"),
+        ("object_version_id", "TEXT"), ("telegram_entity_id", "TEXT"),
+        ("channel_title", "TEXT"), ("username", "TEXT"),
+        ("source_link", "TEXT"), ("message_date", "TEXT"),
+        ("message_link", "TEXT"), ("b2_metadata_json", "TEXT"),
+    ),
+    "reference_video_frames": (
+        ("whash", "TEXT"), ("visual_embedding_json", "TEXT"),
+        ("fingerprint_spec_version", "TEXT"), ("fingerprint_schema_version", "TEXT"),
+        ("normalization_version", "TEXT"),
+        ("algorithm_metadata_json", "TEXT"),
+        ("legacy_phash", "TEXT"), ("legacy_dhash", "TEXT"),
+    ),
+    "archive_video_frames": (
+        ("whash", "TEXT"), ("visual_embedding_json", "TEXT"),
+        ("fingerprint_spec_version", "TEXT"), ("fingerprint_schema_version", "TEXT"),
+        ("normalization_version", "TEXT"),
+        ("algorithm_metadata_json", "TEXT"),
+        ("legacy_phash", "TEXT"), ("legacy_dhash", "TEXT"),
+    ),
+    "index_runs": (
+        ("objects_scanned", "INTEGER NOT NULL DEFAULT 0"),
+        ("fatal_error", "TEXT"),
+        ("scan_complete", "INTEGER NOT NULL DEFAULT 0"),
+    ),
+    "video_index_runs": (
+        ("fatal_error", "TEXT"),
+        ("scan_complete", "INTEGER NOT NULL DEFAULT 0"),
+    ),
+    "fingerprint_match_runs": (
+        ("customer_case_id", "INTEGER"),
+        ("index_coverage_complete", "INTEGER NOT NULL DEFAULT 0"),
+        ("index_coverage_details_json", "TEXT"),
+    ),
+    "fingerprint_no_match_diagnostics": (
+        ("reference_label", "TEXT"),
+        ("closest_phash_candidate", "TEXT"),
+        ("closest_dhash_candidate", "TEXT"),
+        ("index_coverage_complete", "INTEGER NOT NULL DEFAULT 0"),
+        ("index_coverage_details_json", "TEXT"),
+    ),
+    "fingerprint_match_results": (("reference_label", "TEXT"),),
+    "customer_cases": (
+        ("status", "TEXT NOT NULL DEFAULT 'ACTIVE'"),
+        ("last_searched_at", "TEXT"),
+        ("last_error", "TEXT"),
+        ("updated_at", "TEXT"),
+    ),
+}
+
+
+def _migrate_diagnostic_reference_identity(connection: sqlite3.Connection) -> None:
+    """Use package-local labels so duplicate-content references stay distinct."""
+
+    row = connection.execute(
+        """
+        SELECT sql FROM sqlite_master
+        WHERE type = 'table' AND name = 'fingerprint_no_match_diagnostics'
+        """
+    ).fetchone()
+    schema = "" if row is None else "".join(str(row[0] or "").lower().split())
+    if "unique(run_id,reference_kind,reference_label)" in schema:
+        return
+    connection.executescript(
+        """
+        ALTER TABLE fingerprint_no_match_diagnostics
+            RENAME TO fingerprint_no_match_diagnostics_pre_cases;
+        CREATE TABLE fingerprint_no_match_diagnostics (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            run_id INTEGER NOT NULL,
+            reference_kind TEXT NOT NULL,
+            reference_id TEXT NOT NULL,
+            reference_label TEXT NOT NULL,
+            reference_filename TEXT NOT NULL,
+            closest_phash_distance INTEGER,
+            closest_dhash_distance INTEGER,
+            closest_phash_candidate TEXT,
+            closest_dhash_candidate TEXT,
+            archive_has_phash INTEGER NOT NULL,
+            archive_has_dhash INTEGER NOT NULL,
+            archive_has_whash INTEGER NOT NULL,
+            archive_has_ahash INTEGER NOT NULL,
+            video_frames_searched INTEGER NOT NULL,
+            crop_hashes_available INTEGER NOT NULL,
+            embeddings_available INTEGER NOT NULL,
+            index_coverage_complete INTEGER NOT NULL DEFAULT 0,
+            index_coverage_details_json TEXT,
+            reason TEXT NOT NULL,
+            FOREIGN KEY (run_id) REFERENCES fingerprint_match_runs (id) ON DELETE CASCADE,
+            UNIQUE (run_id, reference_kind, reference_label)
+        );
+        INSERT INTO fingerprint_no_match_diagnostics (
+            id, run_id, reference_kind, reference_id, reference_label,
+            reference_filename, closest_phash_distance,
+            closest_dhash_distance, closest_phash_candidate,
+            closest_dhash_candidate, archive_has_phash, archive_has_dhash,
+            archive_has_whash, archive_has_ahash, video_frames_searched,
+            crop_hashes_available, embeddings_available,
+            index_coverage_complete, index_coverage_details_json, reason
+        )
+        SELECT id, run_id, reference_kind, reference_id,
+               COALESCE(reference_label, printf('legacy_reference_%d', id)),
+               reference_filename, closest_phash_distance,
+               closest_dhash_distance, closest_phash_candidate,
+               closest_dhash_candidate, archive_has_phash, archive_has_dhash,
+               archive_has_whash, archive_has_ahash, video_frames_searched,
+               crop_hashes_available, embeddings_available,
+               index_coverage_complete, index_coverage_details_json, reason
+        FROM fingerprint_no_match_diagnostics_pre_cases;
+        DROP TABLE fingerprint_no_match_diagnostics_pre_cases;
+        """
+    )
+
+
+def _backfill_customer_cases(connection: sqlite3.Connection) -> None:
+    """Create stable case records for packages imported before case support."""
+
+    next_number = int(
+        connection.execute("SELECT COALESCE(MAX(id), 0) + 1 FROM customer_cases").fetchone()[0]
+    )
+    packages = connection.execute(
+        """
+        SELECT p.* FROM fingerprint_packages p
+        LEFT JOIN customer_cases c ON c.package_id = p.id
+        WHERE c.id IS NULL
+        ORDER BY p.id
+        """
+    ).fetchall()
+    for package in packages:
+        package_id = int(package["id"])
+        image_count = int(connection.execute(
+            "SELECT COUNT(*) FROM package_image_references WHERE package_id = ?",
+            (package_id,),
+        ).fetchone()[0])
+        video_count = int(connection.execute(
+            "SELECT COUNT(*) FROM package_video_references WHERE package_id = ?",
+            (package_id,),
+        ).fetchone()[0])
+        connection.execute(
+            """
+            INSERT INTO customer_cases (
+                case_id, package_id, package_filename, package_sha256,
+                imported_at, active, image_reference_count,
+                video_reference_count
+            ) VALUES (?, ?, ?, ?, ?, 1, ?, ?)
+            """,
+            (
+                f"CASE_{next_number:03d}",
+                package_id,
+                Path(str(package["source_path"])).name,
+                package["source_sha256"],
+                package["imported_at"],
+                image_count,
+                video_count,
+            ),
+        )
+        next_number += 1
+
+
+def _migrate_fingerprint_package_schema(connection: sqlite3.Connection) -> None:
+    """Upgrade the 1.1 package tables without losing imported audit history."""
+
+    package_columns = {
+        str(row["name"])
+        for row in connection.execute("PRAGMA table_info(fingerprint_packages)")
+    }
+    if "include_original_filenames" not in package_columns:
+        connection.execute(
+            """
+            ALTER TABLE fingerprint_packages
+            ADD COLUMN include_original_filenames INTEGER NOT NULL DEFAULT 1
+            CHECK (include_original_filenames IN (0, 1))
+            """
+        )
+
+    image_columns = {
+        str(row["name"])
+        for row in connection.execute("PRAGMA table_info(package_image_references)")
+    }
+    image_schema_row = connection.execute(
+        "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'package_image_references'"
+    ).fetchone()
+    image_schema = "" if image_schema_row is None else str(image_schema_row[0] or "")
+    normalized_schema = "".join(image_schema.lower().split())
+    if (
+        {"reference_label", "original_filename"}.issubset(image_columns)
+        and "unique(package_id,reference_label)" in normalized_schema
+    ):
+        return
+
+    connection.execute("PRAGMA foreign_keys = OFF")
+    try:
+        connection.executescript(
+            """
+            ALTER TABLE package_video_frames RENAME TO package_video_frames_v110;
+            ALTER TABLE package_image_references RENAME TO package_image_references_v110;
+            ALTER TABLE package_video_references RENAME TO package_video_references_v110;
+
+            CREATE TABLE package_image_references (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                package_id INTEGER NOT NULL,
+                reference_id TEXT NOT NULL,
+                reference_label TEXT NOT NULL,
+                original_filename TEXT,
+                filename TEXT NOT NULL,
+                sha256 TEXT,
+                width INTEGER NOT NULL,
+                height INTEGER NOT NULL,
+                aspect_ratio REAL NOT NULL,
+                phash TEXT NOT NULL,
+                dhash TEXT NOT NULL,
+                whash TEXT NOT NULL,
+                ahash TEXT NOT NULL,
+                crop_resistant_phash_json TEXT NOT NULL,
+                visual_embedding_json TEXT,
+                FOREIGN KEY (package_id) REFERENCES fingerprint_packages (id) ON DELETE CASCADE,
+                UNIQUE (package_id, reference_label)
+            );
+            CREATE TABLE package_video_references (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                package_id INTEGER NOT NULL,
+                reference_id TEXT NOT NULL,
+                reference_label TEXT NOT NULL,
+                original_filename TEXT,
+                filename TEXT NOT NULL,
+                sha256 TEXT,
+                duration REAL NOT NULL,
+                width INTEGER NOT NULL,
+                height INTEGER NOT NULL,
+                fps REAL NOT NULL,
+                frame_interval REAL NOT NULL,
+                FOREIGN KEY (package_id) REFERENCES fingerprint_packages (id) ON DELETE CASCADE,
+                UNIQUE (package_id, reference_label)
+            );
+            CREATE TABLE package_video_frames (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                package_video_id INTEGER NOT NULL,
+                frame_index INTEGER NOT NULL,
+                timestamp REAL NOT NULL,
+                phash TEXT NOT NULL,
+                dhash TEXT NOT NULL,
+                whash TEXT NOT NULL,
+                visual_embedding_json TEXT,
+                FOREIGN KEY (package_video_id) REFERENCES package_video_references (id) ON DELETE CASCADE,
+                UNIQUE (package_video_id, frame_index)
+            );
+
+            INSERT INTO package_image_references (
+                id, package_id, reference_id, reference_label, original_filename,
+                filename, sha256, width, height, aspect_ratio, phash, dhash,
+                whash, ahash, crop_resistant_phash_json, visual_embedding_json
+            )
+            SELECT id, package_id, reference_id, printf('reference_%03d', id),
+                   filename, filename, sha256, width, height, aspect_ratio,
+                   phash, dhash, whash, ahash, crop_resistant_phash_json,
+                   visual_embedding_json
+            FROM package_image_references_v110;
+
+            INSERT INTO package_video_references (
+                id, package_id, reference_id, reference_label, original_filename,
+                filename, sha256, duration, width, height, fps, frame_interval
+            )
+            SELECT id, package_id, reference_id, printf('reference_%03d', id),
+                   filename, filename, sha256, duration, width, height, fps,
+                   frame_interval
+            FROM package_video_references_v110;
+
+            INSERT INTO package_video_frames (
+                id, package_video_id, frame_index, timestamp, phash, dhash,
+                whash, visual_embedding_json
+            )
+            SELECT id, package_video_id, frame_index, timestamp, phash, dhash,
+                   whash, visual_embedding_json
+            FROM package_video_frames_v110;
+
+            DROP TABLE package_video_frames_v110;
+            DROP TABLE package_image_references_v110;
+            DROP TABLE package_video_references_v110;
+
+            CREATE INDEX IF NOT EXISTS idx_package_images_sha256
+                ON package_image_references (sha256);
+            CREATE INDEX IF NOT EXISTS idx_package_images_phash
+                ON package_image_references (phash);
+            CREATE INDEX IF NOT EXISTS idx_package_videos_sha256
+                ON package_video_references (sha256);
+            CREATE INDEX IF NOT EXISTS idx_package_video_frames_video
+                ON package_video_frames (package_video_id, frame_index);
+            """
+        )
+    finally:
+        connection.execute("PRAGMA foreign_keys = ON")
+
+
+def _mark_incompatible_fingerprint_rows(connection: sqlite3.Connection) -> None:
+    """Make every non-current local fingerprint ineligible for matching."""
+
+    metadata = serialized_algorithm_metadata()
+    for table in ("reference_images", "media_objects", "reference_videos", "archive_videos"):
+        connection.execute(
+            f"""
+            UPDATE {table}
+            SET fingerprint_upgrade_status = 'pending'
+            WHERE fingerprint_upgrade_status = 'complete'
+              AND (
+                    fingerprint_schema_version IS NULL
+                 OR fingerprint_schema_version != ?
+                 OR normalization_version IS NULL
+                 OR normalization_version != ?
+                 OR algorithm_metadata_json IS NULL
+                 OR algorithm_metadata_json != ?
+              )
+            """,
+            (FINGERPRINT_SCHEMA_VERSION, NORMALIZATION_VERSION, metadata),
+        )
+    connection.execute(
+        """
+        DELETE FROM fingerprint_hash_bands
+        WHERE entity_type = 'archive_image'
+          AND entity_id IN (
+              SELECT id FROM media_objects
+              WHERE fingerprint_upgrade_status != 'complete'
+          )
+        """
+    )
+    connection.execute(
+        """
+        DELETE FROM fingerprint_hash_bands
+        WHERE entity_type = 'archive_video_frame'
+          AND entity_id IN (
+              SELECT f.id
+              FROM archive_video_frames f
+              JOIN archive_videos v ON v.id = f.archive_video_id
+              WHERE v.fingerprint_upgrade_status != 'complete'
+          )
+        """
+    )
+
+
+def _apply_additive_migrations(connection: sqlite3.Connection) -> None:
+    """Apply only additive, idempotent changes to legacy persistent indexes."""
+
+    connection.executescript(FINGERPRINT_PACKAGE_SCHEMA)
+    connection.executescript(CONTINUOUS_INDEX_SCHEMA)
+    connection.executescript(CASE_OPERATION_SCHEMA)
+    for table, columns in MIGRATION_COLUMNS.items():
+        existing = {
+            str(row["name"])
+            for row in connection.execute(f"PRAGMA table_info({table})")
+        }
+        for column, declaration in columns:
+            if column not in existing:
+                connection.execute(
+                    f"ALTER TABLE {table} ADD COLUMN {column} {declaration}"
+                )
+    connection.execute(
+        "INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (2, CURRENT_TIMESTAMP)"
+    )
+    _migrate_fingerprint_package_schema(connection)
+    _migrate_diagnostic_reference_identity(connection)
+    _backfill_customer_cases(connection)
+    connection.execute(
+        "INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (3, CURRENT_TIMESTAMP)"
+    )
+    _mark_incompatible_fingerprint_rows(connection)
+    connection.execute(
+        "INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (4, CURRENT_TIMESTAMP)"
+    )
+    connection.execute(
+        "INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (5, CURRENT_TIMESTAMP)"
+    )
+    connection.execute(
+        "INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (6, CURRENT_TIMESTAMP)"
+    )
+    connection.execute(
+        "INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (7, CURRENT_TIMESTAMP)"
+    )
+    connection.execute(
+        "INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (8, CURRENT_TIMESTAMP)"
+    )
+
+
+def replace_hash_bands(
+    connection: sqlite3.Connection,
+    entity_type: str,
+    entity_id: int,
+    hashes: dict[str, str | tuple[str, ...] | list[str] | None],
+) -> None:
+    """Persist eight 8-bit bands per 64-bit hash for cheap candidate lookup."""
+    connection.execute(
+        "DELETE FROM fingerprint_hash_bands WHERE entity_type = ? AND entity_id = ?",
+        (entity_type, entity_id),
+    )
+    rows: list[tuple[str, int, str, int, int, int]] = []
+    for hash_type, raw_values in hashes.items():
+        if raw_values is None:
+            continue
+        values = raw_values if isinstance(raw_values, (tuple, list)) else (raw_values,)
+        for ordinal, value in enumerate(values):
+            if not isinstance(value, str) or len(value) != 16:
+                continue
+            try:
+                numeric = int(value, 16)
+            except ValueError:
+                continue
+            for band_index in range(8):
+                shift = (7 - band_index) * 8
+                rows.append(
+                    (
+                        entity_type,
+                        entity_id,
+                        hash_type,
+                        ordinal,
+                        band_index,
+                        (numeric >> shift) & 0xFF,
+                    )
+                )
+    connection.executemany(
+        """
+        INSERT INTO fingerprint_hash_bands (
+            entity_type, entity_id, hash_type, hash_ordinal, band_index, band_value
+        ) VALUES (?, ?, ?, ?, ?, ?)
+        """,
+        rows,
+    )
+
+
+def query_hash_band_candidates(
+    connection: sqlite3.Connection,
+    entity_type: str,
+    hash_type: str,
+    hashes: tuple[str, ...],
+) -> set[int]:
+    """Return archive IDs sharing at least one exact 8-bit band."""
+    candidates: set[int] = set()
+    for value in hashes:
+        try:
+            numeric = int(value, 16)
+        except (TypeError, ValueError):
+            continue
+        for band_index in range(8):
+            shift = (7 - band_index) * 8
+            band_value = (numeric >> shift) & 0xFF
+            rows = connection.execute(
+                """
+                SELECT DISTINCT entity_id FROM fingerprint_hash_bands
+                WHERE entity_type = ? AND hash_type = ?
+                  AND band_index = ? AND band_value = ?
+                """,
+                (entity_type, hash_type, band_index, band_value),
+            )
+            candidates.update(int(row[0]) for row in rows)
+    return candidates
 
 
 @dataclass(frozen=True, slots=True)
@@ -242,6 +1070,19 @@ class ReferenceImageRecord:
     phash: str
     dhash: str
     indexed_at: str
+    original_width: int | None = None
+    original_height: int | None = None
+    aspect_ratio: float | None = None
+    whash: str | None = None
+    ahash: str | None = None
+    crop_resistant_phash_json: str | None = None
+    fingerprint_spec_version: str | None = None
+    fingerprint_schema_version: str | None = None
+    normalization_version: str | None = None
+    algorithm_metadata_json: str | None = None
+    visual_embedding_json: str | None = None
+    embedding_model_sha256: str | None = None
+    fingerprint_upgrade_status: str = "pending"
 
 
 @dataclass(frozen=True, slots=True)
@@ -272,6 +1113,28 @@ class MediaObjectRecord:
     status: str = "PENDING"
     indexed_at: str | None = None
     error_message: str | None = None
+    original_width: int | None = None
+    original_height: int | None = None
+    aspect_ratio: float | None = None
+    whash: str | None = None
+    ahash: str | None = None
+    crop_resistant_phash_json: str | None = None
+    fingerprint_spec_version: str | None = None
+    fingerprint_schema_version: str | None = None
+    normalization_version: str | None = None
+    algorithm_metadata_json: str | None = None
+    visual_embedding_json: str | None = None
+    embedding_model_sha256: str | None = None
+    fingerprint_upgrade_status: str = "pending"
+    fingerprint_upgrade_error: str | None = None
+    object_version_id: str | None = None
+    telegram_entity_id: str | None = None
+    channel_title: str | None = None
+    username: str | None = None
+    source_link: str | None = None
+    message_date: str | None = None
+    message_link: str | None = None
+    b2_metadata_json: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -310,6 +1173,12 @@ class VideoFrameRecord:
     timestamp: float
     phash: str
     dhash: str
+    whash: str | None = None
+    visual_embedding_json: str | None = None
+    fingerprint_spec_version: str | None = None
+    fingerprint_schema_version: str | None = None
+    normalization_version: str | None = None
+    algorithm_metadata_json: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -328,6 +1197,13 @@ class ReferenceVideoRecord:
     status: str
     indexed_at: str | None
     error_message: str | None = None
+    fps: float | None = None
+    fingerprint_spec_version: str | None = None
+    fingerprint_schema_version: str | None = None
+    normalization_version: str | None = None
+    algorithm_metadata_json: str | None = None
+    embedding_model_sha256: str | None = None
+    fingerprint_upgrade_status: str = "pending"
 
 
 @dataclass(frozen=True, slots=True)
@@ -350,6 +1226,22 @@ class ArchiveVideoRecord:
     indexed_at: str | None
     error_message: str | None = None
     decode_seconds: float = 0.0
+    fps: float | None = None
+    fingerprint_spec_version: str | None = None
+    fingerprint_schema_version: str | None = None
+    normalization_version: str | None = None
+    algorithm_metadata_json: str | None = None
+    embedding_model_sha256: str | None = None
+    fingerprint_upgrade_status: str = "pending"
+    fingerprint_upgrade_error: str | None = None
+    object_version_id: str | None = None
+    telegram_entity_id: str | None = None
+    channel_title: str | None = None
+    username: str | None = None
+    source_link: str | None = None
+    message_date: str | None = None
+    message_link: str | None = None
+    b2_metadata_json: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -389,6 +1281,7 @@ def open_database(database_path: str | Path) -> Iterator[sqlite3.Connection]:
         connection.executescript(REFERENCE_IMAGES_SCHEMA)
         connection.executescript(MEDIA_MATCH_SCHEMA)
         connection.executescript(EXTENDED_MEDIA_SCHEMA)
+        _apply_additive_migrations(connection)
         yield connection
         connection.commit()
     except Exception:
@@ -423,8 +1316,21 @@ def upsert_reference_image(
             sha256,
             phash,
             dhash,
-            indexed_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            indexed_at,
+            original_width,
+            original_height,
+            aspect_ratio,
+            whash,
+            ahash,
+            crop_resistant_phash_json,
+            fingerprint_spec_version,
+            fingerprint_schema_version,
+            normalization_version,
+            algorithm_metadata_json,
+            visual_embedding_json,
+            embedding_model_sha256,
+            fingerprint_upgrade_status
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(file_path) DO UPDATE SET
             filename = excluded.filename,
             file_size = excluded.file_size,
@@ -434,7 +1340,20 @@ def upsert_reference_image(
             sha256 = excluded.sha256,
             phash = excluded.phash,
             dhash = excluded.dhash,
-            indexed_at = excluded.indexed_at
+            indexed_at = excluded.indexed_at,
+            original_width = excluded.original_width,
+            original_height = excluded.original_height,
+            aspect_ratio = excluded.aspect_ratio,
+            whash = excluded.whash,
+            ahash = excluded.ahash,
+            crop_resistant_phash_json = excluded.crop_resistant_phash_json,
+            fingerprint_spec_version = excluded.fingerprint_spec_version,
+            fingerprint_schema_version = excluded.fingerprint_schema_version,
+            normalization_version = excluded.normalization_version,
+            algorithm_metadata_json = excluded.algorithm_metadata_json,
+            visual_embedding_json = excluded.visual_embedding_json,
+            embedding_model_sha256 = excluded.embedding_model_sha256,
+            fingerprint_upgrade_status = excluded.fingerprint_upgrade_status
         """,
         (
             record.file_path,
@@ -447,6 +1366,19 @@ def upsert_reference_image(
             record.phash,
             record.dhash,
             record.indexed_at,
+            record.original_width,
+            record.original_height,
+            record.aspect_ratio,
+            record.whash,
+            record.ahash,
+            record.crop_resistant_phash_json,
+            record.fingerprint_spec_version,
+            record.fingerprint_schema_version or record.fingerprint_spec_version,
+            record.normalization_version,
+            record.algorithm_metadata_json,
+            record.visual_embedding_json,
+            record.embedding_model_sha256,
+            record.fingerprint_upgrade_status,
         ),
     )
 
@@ -509,8 +1441,30 @@ def upsert_media_object(
             dhash,
             status,
             indexed_at,
-            error_message
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            error_message,
+            original_width,
+            original_height,
+            aspect_ratio,
+            whash,
+            ahash,
+            crop_resistant_phash_json,
+            fingerprint_spec_version,
+            fingerprint_schema_version,
+            normalization_version,
+            algorithm_metadata_json,
+            visual_embedding_json,
+            embedding_model_sha256,
+            fingerprint_upgrade_status,
+            fingerprint_upgrade_error,
+            object_version_id,
+            telegram_entity_id,
+            channel_title,
+            username,
+            source_link,
+            message_date,
+            message_link,
+            b2_metadata_json
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(object_key) DO UPDATE SET
             channel_name = excluded.channel_name,
             message_id = excluded.message_id,
@@ -525,7 +1479,29 @@ def upsert_media_object(
             dhash = excluded.dhash,
             status = excluded.status,
             indexed_at = excluded.indexed_at,
-            error_message = excluded.error_message
+            error_message = excluded.error_message,
+            original_width = excluded.original_width,
+            original_height = excluded.original_height,
+            aspect_ratio = excluded.aspect_ratio,
+            whash = excluded.whash,
+            ahash = excluded.ahash,
+            crop_resistant_phash_json = excluded.crop_resistant_phash_json,
+            fingerprint_spec_version = excluded.fingerprint_spec_version,
+            fingerprint_schema_version = excluded.fingerprint_schema_version,
+            normalization_version = excluded.normalization_version,
+            algorithm_metadata_json = excluded.algorithm_metadata_json,
+            visual_embedding_json = excluded.visual_embedding_json,
+            embedding_model_sha256 = excluded.embedding_model_sha256,
+            fingerprint_upgrade_status = excluded.fingerprint_upgrade_status,
+            fingerprint_upgrade_error = excluded.fingerprint_upgrade_error,
+            object_version_id = excluded.object_version_id,
+            telegram_entity_id = excluded.telegram_entity_id,
+            channel_title = excluded.channel_title,
+            username = excluded.username,
+            source_link = excluded.source_link,
+            message_date = excluded.message_date,
+            message_link = excluded.message_link,
+            b2_metadata_json = excluded.b2_metadata_json
         """,
         (
             record.object_key,
@@ -543,14 +1519,65 @@ def upsert_media_object(
             record.status,
             record.indexed_at,
             record.error_message,
+            record.original_width,
+            record.original_height,
+            record.aspect_ratio,
+            record.whash,
+            record.ahash,
+            record.crop_resistant_phash_json,
+            record.fingerprint_spec_version,
+            record.fingerprint_schema_version or record.fingerprint_spec_version,
+            record.normalization_version,
+            record.algorithm_metadata_json,
+            record.visual_embedding_json,
+            record.embedding_model_sha256,
+            record.fingerprint_upgrade_status,
+            record.fingerprint_upgrade_error,
+            record.object_version_id,
+            record.telegram_entity_id,
+            record.channel_title,
+            record.username,
+            record.source_link,
+            record.message_date,
+            record.message_link,
+            record.b2_metadata_json,
         ),
+    )
+    media_id = int(
+        connection.execute(
+            "SELECT id FROM media_objects WHERE object_key = ?", (record.object_key,)
+        ).fetchone()[0]
+    )
+    crop_hashes: tuple[str, ...] = ()
+    if record.crop_resistant_phash_json:
+        try:
+            decoded = json.loads(record.crop_resistant_phash_json)
+            if isinstance(decoded, list):
+                crop_hashes = tuple(str(value) for value in decoded)
+        except (TypeError, ValueError):
+            crop_hashes = ()
+    replace_hash_bands(
+        connection,
+        "archive_image",
+        media_id,
+        {
+            "phash": record.phash,
+            "dhash": record.dhash,
+            "whash": record.whash,
+            "ahash": record.ahash,
+            "crop": crop_hashes,
+        },
     )
 
 
 def get_reference_images(connection: sqlite3.Connection) -> list[sqlite3.Row]:
     """Return all indexed references in stable ID order."""
     return connection.execute(
-        "SELECT * FROM reference_images ORDER BY id"
+        """
+        SELECT * FROM reference_images
+        WHERE fingerprint_upgrade_status = 'complete'
+        ORDER BY id
+        """
     ).fetchall()
 
 
@@ -561,6 +1588,7 @@ def get_indexed_media_objects(connection: sqlite3.Connection) -> list[sqlite3.Ro
         SELECT *
         FROM media_objects
         WHERE LOWER(status) = 'indexed'
+          AND fingerprint_upgrade_status = 'complete'
           AND sha256 IS NOT NULL
           AND phash IS NOT NULL
           AND dhash IS NOT NULL
@@ -700,6 +1728,9 @@ def finish_index_run(
     errors: int,
     bytes_processed: int,
     elapsed_seconds: float,
+    objects_scanned: int | None = None,
+    fatal_error: str | None = None,
+    scan_complete: bool = False,
 ) -> None:
     """Persist final counters for a completed or gracefully interrupted run."""
     connection.execute(
@@ -712,7 +1743,10 @@ def finish_index_run(
             skipped_unchanged = ?,
             errors = ?,
             bytes_processed = ?,
-            elapsed_seconds = ?
+            elapsed_seconds = ?,
+            objects_scanned = ?,
+            fatal_error = ?,
+            scan_complete = ?
         WHERE id = ?
         """,
         (
@@ -724,6 +1758,9 @@ def finish_index_run(
             errors,
             bytes_processed,
             elapsed_seconds,
+            total_seen if objects_scanned is None else objects_scanned,
+            fatal_error,
+            int(scan_complete),
             run_id,
         ),
     )
@@ -851,8 +1888,11 @@ def upsert_reference_video(
         INSERT INTO reference_videos (
             file_path, filename, file_size, sha256, duration, width, height,
             codec_name, container_name, metadata_json, frame_interval, status,
-            indexed_at, error_message
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            indexed_at, error_message, fps, fingerprint_spec_version,
+            fingerprint_schema_version, normalization_version,
+            algorithm_metadata_json, embedding_model_sha256,
+            fingerprint_upgrade_status
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(file_path) DO UPDATE SET
             filename = excluded.filename, file_size = excluded.file_size,
             sha256 = excluded.sha256, duration = excluded.duration,
@@ -862,13 +1902,25 @@ def upsert_reference_video(
             metadata_json = excluded.metadata_json,
             frame_interval = excluded.frame_interval, status = excluded.status,
             indexed_at = excluded.indexed_at,
-            error_message = excluded.error_message
+            error_message = excluded.error_message,
+            fps = excluded.fps,
+            fingerprint_spec_version = excluded.fingerprint_spec_version,
+            fingerprint_schema_version = excluded.fingerprint_schema_version,
+            normalization_version = excluded.normalization_version,
+            algorithm_metadata_json = excluded.algorithm_metadata_json,
+            embedding_model_sha256 = excluded.embedding_model_sha256,
+            fingerprint_upgrade_status = excluded.fingerprint_upgrade_status
         """,
         (
             record.file_path, record.filename, record.file_size, record.sha256,
             record.duration, record.width, record.height, record.codec_name,
             record.container_name, record.metadata_json, record.frame_interval,
             record.status, record.indexed_at, record.error_message,
+            record.fps, record.fingerprint_spec_version,
+            record.fingerprint_schema_version or record.fingerprint_spec_version,
+            record.normalization_version, record.algorithm_metadata_json,
+            record.embedding_model_sha256,
+            record.fingerprint_upgrade_status,
         ),
     )
     video_id = int(get_reference_video(connection, record.file_path)["id"])
@@ -879,17 +1931,28 @@ def upsert_reference_video(
     connection.executemany(
         """
         INSERT INTO reference_video_frames (
-            reference_video_id, frame_index, timestamp, phash, dhash
-        ) VALUES (?, ?, ?, ?, ?)
+            reference_video_id, frame_index, timestamp, phash, dhash, whash,
+            visual_embedding_json, fingerprint_spec_version,
+            fingerprint_schema_version, normalization_version,
+            algorithm_metadata_json
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
-        ((video_id, f.frame_index, f.timestamp, f.phash, f.dhash) for f in frames),
+        ((video_id, f.frame_index, f.timestamp, f.phash, f.dhash, f.whash,
+          f.visual_embedding_json, f.fingerprint_spec_version,
+          f.fingerprint_schema_version or f.fingerprint_spec_version,
+          f.normalization_version, f.algorithm_metadata_json) for f in frames),
     )
     return video_id
 
 
 def get_indexed_reference_videos(connection: sqlite3.Connection) -> list[sqlite3.Row]:
     return connection.execute(
-        "SELECT * FROM reference_videos WHERE LOWER(status) = 'indexed' ORDER BY id"
+        """
+        SELECT * FROM reference_videos
+        WHERE LOWER(status) = 'indexed'
+          AND fingerprint_upgrade_status = 'complete'
+        ORDER BY id
+        """
     ).fetchall()
 
 
@@ -927,8 +1990,13 @@ def upsert_archive_video(
             object_key, channel_name, message_id, file_size, etag,
             last_modified, sha256, duration, width, height, codec_name,
             container_name, metadata_json, frame_interval, status, indexed_at,
-            error_message, decode_seconds
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            error_message, decode_seconds, fps, fingerprint_spec_version,
+            fingerprint_schema_version, normalization_version,
+            algorithm_metadata_json, embedding_model_sha256,
+            fingerprint_upgrade_status, fingerprint_upgrade_error,
+            object_version_id, telegram_entity_id, channel_title, username,
+            source_link, message_date, message_link, b2_metadata_json
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(object_key) DO UPDATE SET
             channel_name = excluded.channel_name,
             message_id = excluded.message_id, file_size = excluded.file_size,
@@ -941,7 +2009,23 @@ def upsert_archive_video(
             frame_interval = excluded.frame_interval, status = excluded.status,
             indexed_at = excluded.indexed_at,
             error_message = excluded.error_message,
-            decode_seconds = excluded.decode_seconds
+            decode_seconds = excluded.decode_seconds,
+            fps = excluded.fps,
+            fingerprint_spec_version = excluded.fingerprint_spec_version,
+            fingerprint_schema_version = excluded.fingerprint_schema_version,
+            normalization_version = excluded.normalization_version,
+            algorithm_metadata_json = excluded.algorithm_metadata_json,
+            embedding_model_sha256 = excluded.embedding_model_sha256,
+            fingerprint_upgrade_status = excluded.fingerprint_upgrade_status,
+            fingerprint_upgrade_error = excluded.fingerprint_upgrade_error,
+            object_version_id = excluded.object_version_id,
+            telegram_entity_id = excluded.telegram_entity_id,
+            channel_title = excluded.channel_title,
+            username = excluded.username,
+            source_link = excluded.source_link,
+            message_date = excluded.message_date,
+            message_link = excluded.message_link,
+            b2_metadata_json = excluded.b2_metadata_json
         """,
         (
             record.object_key, record.channel_name, record.message_id,
@@ -950,6 +2034,14 @@ def upsert_archive_video(
             record.container_name, record.metadata_json, record.frame_interval,
             record.status, record.indexed_at, record.error_message,
             record.decode_seconds,
+            record.fps, record.fingerprint_spec_version,
+            record.fingerprint_schema_version or record.fingerprint_spec_version,
+            record.normalization_version, record.algorithm_metadata_json,
+            record.embedding_model_sha256,
+            record.fingerprint_upgrade_status, record.fingerprint_upgrade_error,
+            record.object_version_id, record.telegram_entity_id,
+            record.channel_title, record.username, record.source_link,
+            record.message_date, record.message_link, record.b2_metadata_json,
         ),
     )
     video_id = int(get_archive_video(connection, record.object_key)["id"])
@@ -959,17 +2051,38 @@ def upsert_archive_video(
     connection.executemany(
         """
         INSERT INTO archive_video_frames (
-            archive_video_id, frame_index, timestamp, phash, dhash
-        ) VALUES (?, ?, ?, ?, ?)
+            archive_video_id, frame_index, timestamp, phash, dhash, whash,
+            visual_embedding_json, fingerprint_spec_version,
+            fingerprint_schema_version, normalization_version,
+            algorithm_metadata_json
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
-        ((video_id, f.frame_index, f.timestamp, f.phash, f.dhash) for f in frames),
+        ((video_id, f.frame_index, f.timestamp, f.phash, f.dhash, f.whash,
+          f.visual_embedding_json, f.fingerprint_spec_version,
+          f.fingerprint_schema_version or f.fingerprint_spec_version,
+          f.normalization_version, f.algorithm_metadata_json) for f in frames),
     )
+    for row in connection.execute(
+        "SELECT id, phash, dhash, whash FROM archive_video_frames WHERE archive_video_id = ?",
+        (video_id,),
+    ):
+        replace_hash_bands(
+            connection,
+            "archive_video_frame",
+            int(row["id"]),
+            {"phash": row["phash"], "dhash": row["dhash"], "whash": row["whash"]},
+        )
     return video_id
 
 
 def get_indexed_archive_videos(connection: sqlite3.Connection) -> list[sqlite3.Row]:
     return connection.execute(
-        "SELECT * FROM archive_videos WHERE LOWER(status) = 'indexed' ORDER BY id"
+        """
+        SELECT * FROM archive_videos
+        WHERE LOWER(status) = 'indexed'
+          AND fingerprint_upgrade_status = 'complete'
+        ORDER BY id
+        """
     ).fetchall()
 
 
@@ -1046,17 +2159,20 @@ def finish_video_index_run(
     interrupted: bool, objects_scanned: int, total_seen: int, indexed: int,
     skipped_unchanged: int, errors: int, bytes_processed: int,
     decode_seconds: float, elapsed_seconds: float,
+    fatal_error: str | None = None,
+    scan_complete: bool = False,
 ) -> None:
     connection.execute(
         """
         UPDATE video_index_runs SET finished_at = ?, interrupted = ?,
             objects_scanned = ?, total_seen = ?, indexed = ?,
             skipped_unchanged = ?, errors = ?, bytes_processed = ?,
-            decode_seconds = ?, elapsed_seconds = ? WHERE id = ?
+            decode_seconds = ?, elapsed_seconds = ?, fatal_error = ?,
+            scan_complete = ? WHERE id = ?
         """,
         (finished_at, int(interrupted), objects_scanned, total_seen, indexed,
          skipped_unchanged, errors, bytes_processed, decode_seconds,
-         elapsed_seconds, run_id),
+         elapsed_seconds, fatal_error, int(scan_complete), run_id),
     )
 
 

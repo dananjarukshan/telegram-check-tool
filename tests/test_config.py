@@ -19,9 +19,12 @@ def test_default_project_configuration(tmp_path: Path) -> None:
     assert config.database_path == (tmp_path / "data" / "media_index.db").resolve()
     assert config.phash_strong_max == 6
     assert config.phash_review_max == 10
-    assert config.b2_index_workers == 2
+    assert config.b2_index_workers == 1
+    assert config.image_workers == 1
     assert config.run_mode == "full"
-    assert config.video_frame_interval_sec == 0.5
+    assert config.continuous_mode is False
+    assert config.b2_scan_interval_minutes == 10.0
+    assert config.video_frame_interval_sec == 0.25
     assert config.video_workers == 1
     assert config.video_frame_phash_max == 6
     assert config.video_min_ordered_frames == 3
