@@ -38,6 +38,7 @@ from app.fingerprint_test_vector import (
     TEST_VECTOR_HASHES,
     TEST_VECTOR_SHA256,
     build_test_image,
+    load_canonical_test_image_bytes,
 )
 from app.hashing import analyze_image, analyze_image_bytes, normalize_pil_image
 from app.video_processing import analyze_video
@@ -63,7 +64,7 @@ def _distance(first: str, second: str) -> int:
 
 
 def test_shared_canonical_image_vector_is_byte_exact() -> None:
-    data = _png_bytes(build_test_image())
+    data = load_canonical_test_image_bytes()
     result = analyze_image_bytes(data, filename_suffix=".png")
 
     assert hashlib.sha256(data).hexdigest() == TEST_VECTOR_SHA256
@@ -185,7 +186,7 @@ def test_video_timestamps_and_frame_hashes_match_reference_vector(tmp_path: Path
 
 
 def _privacy_package() -> dict[str, object]:
-    result = analyze_image_bytes(_png_bytes(build_test_image()), filename_suffix=".png")
+    result = analyze_image_bytes(load_canonical_test_image_bytes(), filename_suffix=".png")
     versions = hash_library_versions()
     image = {
         "reference_id": f"image_sha256:{result.sha256}",

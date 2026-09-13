@@ -1,6 +1,8 @@
 """Canonical compatibility fixtures shared with ReferenceFingerprintGenerator."""
 
-from __future__ import annotations
+import hashlib
+import io
+from pathlib import Path
 
 from PIL import Image
 
@@ -29,6 +31,29 @@ TEST_VECTOR_CROP_HASHES = [
 
 WIDTH = 96
 HEIGHT = 72
+
+CANONICAL_TEST_IMAGE_PATH = Path(__file__).parent / "test_vectors" / "test_image.png"
+FALLBACK_TEST_IMAGE_PATH = Path(__file__).parent.parent / "test_vectors" / "test_image.png"
+
+
+def load_canonical_test_image_bytes() -> bytes:
+    """Return the exact, byte-stable bytes of the canonical PNG test fixture."""
+
+    if CANONICAL_TEST_IMAGE_PATH.is_file():
+        data = CANONICAL_TEST_IMAGE_PATH.read_bytes()
+    elif FALLBACK_TEST_IMAGE_PATH.is_file():
+        data = FALLBACK_TEST_IMAGE_PATH.read_bytes()
+    else:
+        output = io.BytesIO()
+        build_test_image().save(output, format="PNG", compress_level=9, optimize=False)
+        data = output.getvalue()
+
+    digest = hashlib.sha256(data).hexdigest()
+    if digest != TEST_VECTOR_SHA256:
+        raise ValueError(
+            f"canonical test vector SHA256 mismatch: expected {TEST_VECTOR_SHA256}, got {digest}"
+        )
+    return data
 
 
 def build_test_image() -> Image.Image:
