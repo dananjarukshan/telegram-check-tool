@@ -32,6 +32,30 @@ services:
         value: case-results/
       - key: COPY_REVIEW_CANDIDATES
         value: "false"
+      - key: MATCH_EMAIL_ENABLED
+        value: "false"
+      - key: MATCH_EMAIL_SMTP_HOST
+        value: smtp.gmail.com
+      - key: MATCH_EMAIL_SMTP_PORT
+        value: "465"
+      - key: MATCH_EMAIL_SMTP_SECURITY
+        value: ssl
+      - key: MATCH_EMAIL_USERNAME
+        sync: false
+      - key: MATCH_EMAIL_APP_PASSWORD
+        sync: false
+      - key: MATCH_EMAIL_FROM
+        sync: false
+      - key: MATCH_EMAIL_TO
+        sync: false
+      - key: MATCH_EMAIL_REVIEW_CANDIDATES
+        value: "false"
+      - key: MATCH_EMAIL_ATTACH_MAX_MB
+        value: "20"
+      - key: MATCH_EMAIL_LINK_EXPIRY_SECONDS
+        value: "86400"
+      - key: MATCH_EMAIL_MAX_RETRIES
+        value: "5"
       - key: DATA_DIR
         value: /var/data/data
       - key: REFERENCE_DIR

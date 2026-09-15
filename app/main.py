@@ -20,6 +20,14 @@ from app.database import (
     get_latest_index_run, get_latest_video_index_run, get_reference_stats,
     open_database,
 )
+from app.email_notifications import (
+    EmailConfigurationError,
+    PermanentEmailError,
+    RetryableEmailError,
+    get_email_status,
+    process_email_outbox,
+    send_test_email,
+)
 from app.extended_matcher import match_extended_database
 from app.hash_reference_importer import import_hash_references
 from app.fingerprint_package import (
@@ -122,6 +130,18 @@ def build_parser() -> argparse.ArgumentParser:
     subparsers.add_parser(
         "fingerprint-self-test",
         help="verify the shared canonical pHash/dHash/wHash/aHash/crop vector",
+    )
+    subparsers.add_parser(
+        "email-test",
+        help="send a simple SMTP test message without requiring a match",
+    )
+    subparsers.add_parser(
+        "email-status",
+        help="show durable match-email outbox counts",
+    )
+    subparsers.add_parser(
+        "retry-emails",
+        help="retry eligible pending and retryable match emails now",
     )
     subparsers.add_parser(
         "export-reports", help="export CSV and text reports from stored matches"
@@ -424,6 +444,7 @@ def import_fingerprint_package_command(
     print(f"Archive objects compared: {processed.comparisons}")
     print(f"Case matches stored: {processed.new_matches}")
     print(f"Original media copied: {processed.copied_media}")
+    print(f"Match emails sent: {processed.email_delivery.sent}")
     print(f"Case results: {processed.reports.result_dir}")
     return 0
 
@@ -488,6 +509,7 @@ def match_case_command(config: AppConfig, case_id: str) -> int:
     print(f"New result rows: {processed.new_matches}")
     print(f"Original media copied: {processed.copied_media}")
     print(f"Total current matches: {processed.reports.total_matches}")
+    print(f"Match emails sent: {processed.email_delivery.sent}")
     return (
         130
         if processed.match_run is not None and processed.match_run.interrupted
@@ -542,6 +564,60 @@ def fingerprint_self_test_command() -> int:
     print("FINGERPRINT SELF TEST FAILED")
     print(result.error)
     return 1
+
+
+def email_test_command(config: AppConfig) -> int:
+    """Send a credential-safe, match-independent SMTP test."""
+    try:
+        sent = send_test_email(config)
+    except (EmailConfigurationError, RetryableEmailError, PermanentEmailError) as error:
+        print(f"Email test failed: {error}")
+        return 1
+    except Exception:
+        print(
+            "Email test failed because of an unexpected local error; "
+            "SMTP credentials were not displayed."
+        )
+        return 1
+    print(f"Test email accepted by SMTP provider: {sent}")
+    return 0
+
+
+def email_status_command(config: AppConfig) -> int:
+    """Print outbox totals without contacting B2 or SMTP."""
+    summary = get_email_status(config.database_path)
+    print(f"Pending: {summary.pending}")
+    print(f"Sending: {summary.sending}")
+    print(f"Sent: {summary.sent}")
+    print(f"Retryable failures: {summary.retryable_failures}")
+    print(f"Permanent failures: {summary.permanent_failures}")
+    return 0
+
+
+def retry_emails_command(config: AppConfig) -> int:
+    """Immediately retry every eligible pending/retryable outbox row."""
+    try:
+        summary = process_email_outbox(
+            config, client=_case_client(config), force=True
+        )
+    except B2Error as error:
+        print(f"Email retry could not prepare matched media: {error}")
+        return 1
+    except Exception:
+        print(
+            "Email retry failed because of an unexpected local error; "
+            "credentials were not displayed and the outbox was preserved."
+        )
+        return 1
+    if summary.configuration_error is not None:
+        print(f"Email retry not started: {summary.configuration_error}")
+        return 2
+    print(f"Attempted: {summary.attempted}")
+    print(f"Sent: {summary.sent}")
+    print(f"Retryable failures: {summary.retryable_failures}")
+    print(f"Permanent failures: {summary.permanent_failures}")
+    print(f"Skipped: {summary.skipped}")
+    return 1 if summary.retryable_failures or summary.permanent_failures else 0
 
 
 def upgrade_index_command(
@@ -763,6 +839,14 @@ def continuous_index_command(config: AppConfig, *, limit: int | None) -> int:
             f"Active cases processed: {len(cycle.case_processing)}",
             flush=True,
         )
+        print(
+            "Match email delivery: "
+            f"attempted={cycle.email_delivery.attempted}, "
+            f"sent={cycle.email_delivery.sent}, "
+            f"retryable_failures={cycle.email_delivery.retryable_failures}, "
+            f"permanent_failures={cycle.email_delivery.permanent_failures}",
+            flush=True,
+        )
         print(f"Current rate: {cycle.objects_per_second:.2f} objects/sec", flush=True)
         print(f"Fingerprint schema version: {FINGERPRINT_SCHEMA_VERSION}", flush=True)
         print(f"Normalization version: {NORMALIZATION_VERSION}", flush=True)
@@ -892,6 +976,15 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if args.command == "fingerprint-self-test":
         return fingerprint_self_test_command()
+
+    if args.command == "email-test":
+        return email_test_command(config)
+
+    if args.command == "email-status":
+        return email_status_command(config)
+
+    if args.command == "retry-emails":
+        return retry_emails_command(config)
 
     if args.command == "match":
         return match_images(

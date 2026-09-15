@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Iterator
 from dataclasses import dataclass
 from datetime import datetime
+from pathlib import Path
 from typing import Any
 
 import boto3
@@ -218,6 +219,57 @@ def copy_b2_object(
         )
     except Exception as error:
         raise_safe_b2_error(error)
+
+
+def download_b2_object(
+    config: AppConfig,
+    object_key: str,
+    destination: str | Path,
+    *,
+    client: Any | None = None,
+) -> None:
+    """Download one private object without exposing credential-bearing errors."""
+    validate_b2_configuration(config)
+    bucket_name = config.b2_bucket_name
+    if bucket_name is None:
+        raise B2ConfigurationError(
+            "B2 configuration is incomplete; check the local connection settings."
+        )
+    try:
+        s3_client = client if client is not None else create_s3_client(config)
+        s3_client.download_file(bucket_name, object_key, str(destination))
+    except Exception as error:
+        raise_safe_b2_error(error)
+
+
+def generate_b2_presigned_url(
+    config: AppConfig,
+    object_key: str,
+    *,
+    expiry_seconds: int,
+    client: Any | None = None,
+) -> str:
+    """Create a bounded private download URL without logging it."""
+    if expiry_seconds < 1:
+        raise ValueError("expiry_seconds must be at least 1")
+    validate_b2_configuration(config)
+    bucket_name = config.b2_bucket_name
+    if bucket_name is None:
+        raise B2ConfigurationError(
+            "B2 configuration is incomplete; check the local connection settings."
+        )
+    try:
+        s3_client = client if client is not None else create_s3_client(config)
+        url = s3_client.generate_presigned_url(
+            "get_object",
+            Params={"Bucket": bucket_name, "Key": object_key},
+            ExpiresIn=expiry_seconds,
+        )
+    except Exception as error:
+        raise_safe_b2_error(error)
+    if not isinstance(url, str) or not url.strip():
+        raise B2RequestError("B2 did not provide a secure media download URL.")
+    return url
 
 
 def put_b2_bytes(

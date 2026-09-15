@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import os
+import re
 from dataclasses import dataclass, field
+from email.utils import parseaddr
 from pathlib import Path
 from typing import Mapping
 
@@ -66,6 +68,18 @@ class AppConfig:
     b2_case_inbox_prefix: str
     b2_case_results_prefix: str
     copy_review_candidates: bool
+    match_email_enabled: bool
+    match_email_smtp_host: str | None
+    match_email_smtp_port: int
+    match_email_smtp_security: str
+    match_email_username: str | None = field(repr=False)
+    match_email_app_password: str | None = field(repr=False)
+    match_email_from: str | None
+    match_email_to: tuple[str, ...]
+    match_email_review_candidates: bool
+    match_email_attach_max_mb: float
+    match_email_link_expiry_seconds: int
+    match_email_max_retries: int
 
     @property
     def b2_configured(self) -> bool:
@@ -169,6 +183,41 @@ def load_config(
             raise ValueError(f"{name} must be {boundary}")
         return value
 
+    def email_address(name: str) -> str | None:
+        value = optional(name)
+        if value is None:
+            return None
+        if "\r" in value or "\n" in value:
+            raise ValueError(f"{name} must be a single email address")
+        _, parsed = parseaddr(value)
+        if not parsed or "@" not in parsed or parsed.startswith("@") or parsed.endswith("@"):
+            raise ValueError(f"{name} must be a valid email address")
+        return value
+
+    def email_recipients(name: str) -> tuple[str, ...]:
+        raw_value = values.get(name, "").strip()
+        if not raw_value:
+            return ()
+        recipients: list[str] = []
+        for item in re.split(r"[,;]", raw_value):
+            value = item.strip()
+            if not value:
+                continue
+            if "\r" in value or "\n" in value:
+                raise ValueError(f"{name} contains an invalid email address")
+            _, parsed = parseaddr(value)
+            if (
+                not parsed
+                or "@" not in parsed
+                or parsed.startswith("@")
+                or parsed.endswith("@")
+            ):
+                raise ValueError(f"{name} contains an invalid email address")
+            normalized = parsed.casefold()
+            if normalized not in recipients:
+                recipients.append(normalized)
+        return tuple(recipients)
+
     phash_strong_max = non_negative_integer("PHASH_STRONG_MAX", 6)
     phash_review_max = non_negative_integer("PHASH_REVIEW_MAX", 10)
     if phash_review_max < phash_strong_max:
@@ -224,6 +273,32 @@ def load_config(
         raise ValueError(
             "score thresholds must satisfy REVIEW <= STRONG <= VERY_STRONG"
         )
+    match_email_smtp_port = non_negative_integer(
+        "MATCH_EMAIL_SMTP_PORT", 465
+    )
+    if not 1 <= match_email_smtp_port <= 65_535:
+        raise ValueError("MATCH_EMAIL_SMTP_PORT must be between 1 and 65535")
+    match_email_smtp_security = values.get(
+        "MATCH_EMAIL_SMTP_SECURITY", "ssl"
+    ).strip().casefold()
+    match_email_smtp_security = {
+        "ssl/tls": "ssl",
+        "tls": "starttls",
+    }.get(match_email_smtp_security, match_email_smtp_security)
+    if match_email_smtp_security not in {"ssl", "starttls"}:
+        raise ValueError(
+            "MATCH_EMAIL_SMTP_SECURITY must be either 'ssl' or 'starttls'"
+        )
+    match_email_link_expiry_seconds = non_negative_integer(
+        "MATCH_EMAIL_LINK_EXPIRY_SECONDS", 86_400
+    )
+    if match_email_link_expiry_seconds < 1:
+        raise ValueError("MATCH_EMAIL_LINK_EXPIRY_SECONDS must be at least 1")
+    match_email_max_retries = non_negative_integer(
+        "MATCH_EMAIL_MAX_RETRIES", 5
+    )
+    if match_email_max_retries < 1:
+        raise ValueError("MATCH_EMAIL_MAX_RETRIES must be at least 1")
     reference_dir = _resolve_path(values.get("REFERENCE_DIR", "reference_media"), root)
     reference_fingerprints_path = _resolve_path(
         values.get(
@@ -291,4 +366,20 @@ def load_config(
         b2_case_inbox_prefix=case_inbox_prefix,
         b2_case_results_prefix=case_results_prefix,
         copy_review_candidates=boolean("COPY_REVIEW_CANDIDATES", False),
+        match_email_enabled=boolean("MATCH_EMAIL_ENABLED", False),
+        match_email_smtp_host=optional("MATCH_EMAIL_SMTP_HOST"),
+        match_email_smtp_port=match_email_smtp_port,
+        match_email_smtp_security=match_email_smtp_security,
+        match_email_username=optional("MATCH_EMAIL_USERNAME"),
+        match_email_app_password=optional("MATCH_EMAIL_APP_PASSWORD"),
+        match_email_from=email_address("MATCH_EMAIL_FROM"),
+        match_email_to=email_recipients("MATCH_EMAIL_TO"),
+        match_email_review_candidates=boolean(
+            "MATCH_EMAIL_REVIEW_CANDIDATES", False
+        ),
+        match_email_attach_max_mb=positive_float(
+            "MATCH_EMAIL_ATTACH_MAX_MB", 20.0
+        ),
+        match_email_link_expiry_seconds=match_email_link_expiry_seconds,
+        match_email_max_retries=match_email_max_retries,
     )

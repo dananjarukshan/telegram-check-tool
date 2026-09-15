@@ -20,7 +20,12 @@ from app.orchestrator import RunAllSummary, rotating_run_logger, run_all_pipelin
 
 
 RENDER_PERSISTENT_ROOT = Path("/var/data")
-TEMP_FILE_PATTERNS = ("b2_image_*", "b2_video_*", "b2_case_*")
+TEMP_FILE_PATTERNS = (
+    "b2_image_*",
+    "b2_video_*",
+    "b2_case_*",
+    "match_email_*",
+)
 
 
 class WorkerConfigurationError(ValueError):
@@ -77,7 +82,7 @@ def validate_worker_storage(
 
 
 def cleanup_stale_temporary_media(temp_dir: str | Path) -> tuple[int, int]:
-    """Remove only stale temporary files created by the B2 media indexers."""
+    """Remove only stale temporary files owned by media/email processing."""
     directory = Path(temp_dir)
     directory.mkdir(parents=True, exist_ok=True)
     removed = 0
@@ -182,6 +187,10 @@ def run_render_worker(
                 f"new_videos={cycle.new_videos_indexed}, "
                 f"case_packages_imported={0 if cycle.case_inbox is None else cycle.case_inbox.imported_packages}, "
                 f"active_cases_processed={len(cycle.case_processing)}, "
+                f"emails_attempted={cycle.email_delivery.attempted}, "
+                f"emails_sent={cycle.email_delivery.sent}, "
+                f"email_retryable_failures={cycle.email_delivery.retryable_failures}, "
+                f"email_permanent_failures={cycle.email_delivery.permanent_failures}, "
                 f"gb_downloaded={cycle.gigabytes_downloaded:.6f}, "
                 f"failures={cycle.failures}, "
                 f"rate={cycle.objects_per_second:.2f}/sec",

@@ -47,6 +47,7 @@ from app.fingerprint_test_vector import (
     TEST_VECTOR_HASHES,
     TEST_VECTOR_SHA256,
 )
+from app.email_notifications import EmailDeliverySummary
 from app.main import main
 
 
@@ -487,3 +488,84 @@ def test_cli_command_aliases(tmp_path: Path, monkeypatch, capsys) -> None:
     # Test enable-case alias
     assert main(["enable-case", "CASE_001"]) == 0
     assert "CASE_001" in capsys.readouterr().out
+
+
+def test_new_exact_and_similar_case_matches_commit_email_outbox_rows(
+    tmp_path: Path, monkeypatch
+) -> None:
+    config = load_config(
+        project_root=tmp_path,
+        environ={
+            "B2_ENDPOINT_URL": "https://example.invalid",
+            "B2_KEY_ID": "mock-key-id",
+            "B2_APPLICATION_KEY": "mock-application-key",
+            "B2_BUCKET_NAME": "test-bucket",
+            "B2_ARCHIVE_PREFIX": "archive/",
+            "MATCH_EMAIL_ENABLED": "true",
+            "MATCH_EMAIL_SMTP_HOST": "smtp.example.invalid",
+            "MATCH_EMAIL_USERNAME": "sender@example.com",
+            "MATCH_EMAIL_APP_PASSWORD": "not-a-real-app-password",
+            "MATCH_EMAIL_FROM": "sender@example.com",
+            "MATCH_EMAIL_TO": "alerts@example.com",
+        },
+    )
+    _seed_archive_media(config.database_path)
+    monkeypatch.setattr(
+        "app.case_service.process_email_outbox",
+        lambda *args, **kwargs: EmailDeliverySummary(),
+    )
+
+    exact_path = tmp_path / "exact-package.json"
+    exact_path.write_text(
+        json.dumps(_create_valid_package_data()), encoding="utf-8"
+    )
+    import_local_case(config, exact_path, case_id="CASE_EMAIL_EXACT")
+
+    similar_data = _create_valid_package_data()
+    similar_image = similar_data["images"][0]
+    similar_image["sha256"] = "f" * 64
+    similar_image["reference_id"] = f"image_sha256:{'f' * 64}"
+    similar_path = tmp_path / "similar-package.json"
+    similar_path.write_text(json.dumps(similar_data), encoding="utf-8")
+    import_local_case(config, similar_path, case_id="CASE_EMAIL_SIMILAR")
+
+    with open_database(config.database_path) as connection:
+        rows = connection.execute(
+            """
+            SELECT n.case_id, m.match_category
+            FROM match_email_notifications n
+            JOIN case_matches m ON m.match_id = n.match_id
+            ORDER BY n.case_id, m.match_category
+            """
+        ).fetchall()
+        exact_categories = {
+            str(row["match_category"])
+            for row in rows if row["case_id"] == "CASE_EMAIL_EXACT"
+        }
+        similar_categories = {
+            str(row["match_category"])
+            for row in rows if row["case_id"] == "CASE_EMAIL_SIMILAR"
+        }
+        unmatched_outbox_rows = connection.execute(
+            """
+            SELECT COUNT(*)
+            FROM match_email_notifications n
+            LEFT JOIN case_matches m ON m.match_id = n.match_id
+            WHERE m.match_id IS NULL
+            """
+        ).fetchone()[0]
+
+    assert "EXACT_FILE_MATCH" in exact_categories
+    assert "EXACT_VIDEO_MATCH" in exact_categories
+    assert exact_categories <= {
+        "EXACT_FILE_MATCH", "EXACT_VIDEO_MATCH",
+        "VERY_STRONG_VISUAL_MATCH", "STRONG_VISUAL_MATCH",
+        "CROPPED_OR_EDITED_MATCH", "IMAGE_FOUND_IN_VIDEO",
+        "VIDEO_CLIP_MATCH",
+    }
+    assert similar_categories & {
+        "VERY_STRONG_VISUAL_MATCH",
+        "STRONG_VISUAL_MATCH",
+        "CROPPED_OR_EDITED_MATCH",
+    }
+    assert unmatched_outbox_rows == 0

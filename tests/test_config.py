@@ -29,6 +29,15 @@ def test_default_project_configuration(tmp_path: Path) -> None:
     assert config.video_frame_phash_max == 6
     assert config.video_min_ordered_frames == 3
     assert config.video_min_match_ratio == 0.6
+    assert config.match_email_enabled is False
+    assert config.match_email_smtp_host is None
+    assert config.match_email_smtp_port == 465
+    assert config.match_email_smtp_security == "ssl"
+    assert config.match_email_to == ()
+    assert config.match_email_review_candidates is False
+    assert config.match_email_attach_max_mb == 20.0
+    assert config.match_email_link_expiry_seconds == 86_400
+    assert config.match_email_max_retries == 5
 
 
 def test_create_directories_is_safe_and_idempotent(tmp_path: Path) -> None:
@@ -173,6 +182,58 @@ def test_run_mode_is_explicit_and_case_insensitive(
 def test_invalid_run_mode_is_rejected(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="RUN_MODE"):
         load_config(project_root=tmp_path, environ={"RUN_MODE": "unsafe"})
+
+
+def test_match_email_settings_load_without_exposing_password(
+    tmp_path: Path,
+) -> None:
+    config = load_config(
+        project_root=tmp_path,
+        environ={
+            "MATCH_EMAIL_ENABLED": "true",
+            "MATCH_EMAIL_SMTP_HOST": "smtp.gmail.com",
+            "MATCH_EMAIL_SMTP_PORT": "587",
+            "MATCH_EMAIL_SMTP_SECURITY": "TLS",
+            "MATCH_EMAIL_USERNAME": "sender@example.com",
+            "MATCH_EMAIL_APP_PASSWORD": "secret-app-password",
+            "MATCH_EMAIL_FROM": "Sender <sender@example.com>",
+            "MATCH_EMAIL_TO": "First@Example.com, second@example.com",
+            "MATCH_EMAIL_REVIEW_CANDIDATES": "true",
+            "MATCH_EMAIL_ATTACH_MAX_MB": "15",
+            "MATCH_EMAIL_LINK_EXPIRY_SECONDS": "3600",
+            "MATCH_EMAIL_MAX_RETRIES": "3",
+        },
+    )
+
+    assert config.match_email_enabled is True
+    assert config.match_email_smtp_security == "starttls"
+    assert config.match_email_smtp_port == 587
+    assert config.match_email_to == (
+        "first@example.com", "second@example.com"
+    )
+    assert config.match_email_review_candidates is True
+    assert config.match_email_attach_max_mb == 15.0
+    assert config.match_email_link_expiry_seconds == 3_600
+    assert config.match_email_max_retries == 3
+    assert "secret-app-password" not in repr(config)
+
+
+@pytest.mark.parametrize(
+    "name,value",
+    (
+        ("MATCH_EMAIL_SMTP_PORT", "0"),
+        ("MATCH_EMAIL_SMTP_SECURITY", "plain"),
+        ("MATCH_EMAIL_TO", "not-an-email"),
+        ("MATCH_EMAIL_ATTACH_MAX_MB", "0"),
+        ("MATCH_EMAIL_LINK_EXPIRY_SECONDS", "0"),
+        ("MATCH_EMAIL_MAX_RETRIES", "0"),
+    ),
+)
+def test_invalid_match_email_settings_are_rejected(
+    tmp_path: Path, name: str, value: str
+) -> None:
+    with pytest.raises(ValueError, match=name):
+        load_config(project_root=tmp_path, environ={name: value})
 
 
 def test_sqlite_uses_durable_single_worker_settings(tmp_path: Path) -> None:

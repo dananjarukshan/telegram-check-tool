@@ -115,16 +115,19 @@ def test_stale_cleanup_only_removes_indexer_owned_files(tmp_path: Path) -> None:
     temp_dir = tmp_path / "temp"
     temp_dir.mkdir()
     stale = temp_dir / "b2_image_abcd.png"
+    stale_email = temp_dir / "match_email_abcd.mp4"
     unrelated = temp_dir / "keep-me.txt"
     matching_directory = temp_dir / "b2_image_directory"
     stale.write_bytes(b"temporary")
+    stale_email.write_bytes(b"temporary email attachment")
     unrelated.write_bytes(b"keep")
     matching_directory.mkdir()
 
     removed, failures = cleanup_stale_temporary_media(temp_dir)
 
-    assert (removed, failures) == (1, 0)
+    assert (removed, failures) == (2, 0)
     assert not stale.exists()
+    assert not stale_email.exists()
     assert unrelated.is_file()
     assert matching_directory.is_dir()
 

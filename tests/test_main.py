@@ -9,6 +9,7 @@ from PIL import Image
 from app.b2_indexer import B2IndexSummary
 from app.config import load_config
 from app.database import finish_index_run, open_database, start_index_run
+from app.email_notifications import EmailDeliverySummary
 from app.main import _graceful_shutdown_signals, main, print_status
 from app.matcher import MatchRunSummary
 from app.orchestrator import RunAllSummary
@@ -38,6 +39,36 @@ def test_main_status_does_not_require_b2(monkeypatch, tmp_path: Path, capsys) ->
 
     assert main(["status"]) == 0
     assert "B2 configured: No" in capsys.readouterr().out
+
+
+def test_email_cli_commands_are_offline_and_report_counts(
+    monkeypatch, tmp_path: Path, capsys
+) -> None:
+    config = load_config(project_root=tmp_path, environ={})
+    monkeypatch.setattr("app.main.load_config", lambda: config)
+    monkeypatch.setattr("app.main.send_test_email", lambda configured: 1)
+    monkeypatch.setattr(
+        "app.main.process_email_outbox",
+        lambda configured, **options: EmailDeliverySummary(
+            attempted=2, sent=1, retryable_failures=1
+        ),
+    )
+
+    assert main(["email-test"]) == 0
+    assert "accepted by SMTP provider: 1" in capsys.readouterr().out
+
+    assert main(["email-status"]) == 0
+    status_output = capsys.readouterr().out
+    assert "Pending: 0" in status_output
+    assert "Sent: 0" in status_output
+    assert "Retryable failures: 0" in status_output
+    assert "Permanent failures: 0" in status_output
+
+    assert main(["retry-emails"]) == 1
+    retry_output = capsys.readouterr().out
+    assert "Attempted: 2" in retry_output
+    assert "Sent: 1" in retry_output
+    assert "Retryable failures: 1" in retry_output
 
 
 def test_hash_references_and_stats_commands(

@@ -18,6 +18,11 @@ from app.b2_indexer import normalize_etag
 from app.case_results import CaseReportSummary, export_case_results
 from app.config import AppConfig
 from app.database import open_database
+from app.email_notifications import (
+    EmailDeliverySummary,
+    enqueue_match_notifications,
+    process_email_outbox,
+)
 from app.fingerprint_package import (
     FingerprintPackageError,
     PackageImportSummary,
@@ -50,6 +55,7 @@ class CaseProcessingSummary:
     copy_errors: int
     match_run: PackageMatchSummary | None
     reports: CaseReportSummary
+    email_delivery: EmailDeliverySummary = EmailDeliverySummary()
 
 
 @dataclass(frozen=True, slots=True)
@@ -286,11 +292,30 @@ def process_case(
             """,
             (_now(), _now(), customer_case_id),
         )
+    email_delivery = EmailDeliverySummary()
+    if config.match_email_enabled and (
+        stop_event is None or not stop_event.is_set()
+    ):
+        try:
+            email_delivery = process_email_outbox(
+                config,
+                client=client,
+                stop_event=stop_event,
+                case_id=normalized,
+            )
+        except Exception:
+            email_delivery = EmailDeliverySummary(
+                configuration_error=(
+                    "Email delivery encountered an unexpected local error; "
+                    "the notification outbox was preserved."
+                )
+            )
     return CaseProcessingSummary(
         case_id=normalized,
         comparisons=len(pending_images) + len(pending_videos),
         new_matches=new_matches, copied_media=copied, reused_copies=reused,
         copy_errors=copy_errors, match_run=match_run, reports=reports,
+        email_delivery=email_delivery,
     )
 
 
@@ -416,6 +441,10 @@ def _materialize_case_run(
                 if category == REVIEW_CANDIDATE and not config.copy_review_candidates
                 else ("pending" if existing_copy is None else existing_copy["copy_status"])
             )
+            is_new_match = connection.execute(
+                "SELECT 1 FROM case_matches WHERE match_id = ?",
+                (match_id,),
+            ).fetchone() is None
             channel_name = archive["channel_title"] or archive["channel_name"]
             crop_evidence = (
                 None if result["crop_match"] is None
@@ -490,6 +519,15 @@ def _materialize_case_run(
                     copy_status, now, now,
                 ),
             )
+            if is_new_match:
+                enqueue_match_notifications(
+                    connection,
+                    config,
+                    match_id=match_id,
+                    case_id=case_id,
+                    match_category=category,
+                    created_at=now,
+                )
             stored += 1
         connection.execute(
             """

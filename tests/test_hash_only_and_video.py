@@ -405,14 +405,14 @@ def test_additive_migration_preserves_legacy_image_rows_and_is_idempotent(tmp_pa
     with open_database(database_path) as migrated:
         assert [row[0] for row in migrated.execute(
             "SELECT version FROM schema_migrations ORDER BY version"
-        )] == [1, 2, 3, 4, 5, 6, 7, 8]
+        )] == [1, 2, 3, 4, 5, 6, 7, 8, 9]
     with open_database(database_path) as migrated_again:
         row = migrated_again.execute(
             "SELECT * FROM media_objects WHERE object_key = 'legacy/image.png'"
         ).fetchone()
         assert [row[0] for row in migrated_again.execute(
             "SELECT version FROM schema_migrations ORDER BY version"
-        )] == [1, 2, 3, 4, 5, 6, 7, 8]
+        )] == [1, 2, 3, 4, 5, 6, 7, 8, 9]
 
     assert row["id"] == legacy_id
     assert row["sha256"] == "a" * 64

@@ -561,6 +561,36 @@ CREATE TABLE IF NOT EXISTS case_media_copies (
 """
 
 
+MATCH_EMAIL_NOTIFICATION_SCHEMA = """
+CREATE TABLE IF NOT EXISTS match_email_notifications (
+    notification_id TEXT PRIMARY KEY,
+    match_id TEXT NOT NULL,
+    case_id TEXT NOT NULL,
+    recipient TEXT NOT NULL COLLATE NOCASE,
+    status TEXT NOT NULL CHECK (
+        status IN (
+            'PENDING', 'SENDING', 'SENT', 'FAILED_RETRYABLE',
+            'FAILED_PERMANENT'
+        )
+    ),
+    attempt_count INTEGER NOT NULL DEFAULT 0 CHECK (attempt_count >= 0),
+    created_at TEXT NOT NULL,
+    last_attempt_at TEXT,
+    next_attempt_at TEXT,
+    sent_at TEXT,
+    last_error TEXT,
+    provider_message_id TEXT,
+    updated_at TEXT NOT NULL,
+    FOREIGN KEY (match_id) REFERENCES case_matches (match_id) ON DELETE CASCADE,
+    UNIQUE (match_id, recipient)
+);
+CREATE INDEX IF NOT EXISTS idx_match_email_delivery
+    ON match_email_notifications (status, next_attempt_at, created_at);
+CREATE INDEX IF NOT EXISTS idx_match_email_case
+    ON match_email_notifications (case_id, status);
+"""
+
+
 MIGRATION_COLUMNS: dict[str, tuple[tuple[str, str], ...]] = {
     "reference_images": (
         ("original_width", "INTEGER"), ("original_height", "INTEGER"),
@@ -946,6 +976,7 @@ def _apply_additive_migrations(connection: sqlite3.Connection) -> None:
     connection.executescript(FINGERPRINT_PACKAGE_SCHEMA)
     connection.executescript(CONTINUOUS_INDEX_SCHEMA)
     connection.executescript(CASE_OPERATION_SCHEMA)
+    connection.executescript(MATCH_EMAIL_NOTIFICATION_SCHEMA)
     for table, columns in MIGRATION_COLUMNS.items():
         existing = {
             str(row["name"])
@@ -980,6 +1011,9 @@ def _apply_additive_migrations(connection: sqlite3.Connection) -> None:
     )
     connection.execute(
         "INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (8, CURRENT_TIMESTAMP)"
+    )
+    connection.execute(
+        "INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (9, CURRENT_TIMESTAMP)"
     )
 
 

@@ -20,6 +20,7 @@ from app.case_service import (
     process_all_active_cases,
 )
 from app.database import open_database
+from app.email_notifications import EmailDeliverySummary, process_email_outbox
 from app.fingerprint_package import load_fingerprint_package, validate_runtime_compatibility
 from app.fingerprint_spec import (
     FINGERPRINT_SCHEMA_VERSION,
@@ -43,6 +44,7 @@ class ContinuousCycleSummary:
     fatal_error: str | None = None
     case_inbox: CaseInboxSummary | None = None
     case_processing: tuple[CaseProcessingSummary, ...] = ()
+    email_delivery: EmailDeliverySummary = EmailDeliverySummary()
 
     @property
     def gigabytes_downloaded(self) -> float:
@@ -152,6 +154,23 @@ def continuous_index(
             case_processing = process_all_active_cases(
                 config, client=s3_client, stop_event=shutdown
             )
+        email_delivery = EmailDeliverySummary()
+        if (
+            fatal_error is None
+            and not shutdown.is_set()
+            and config.match_email_enabled
+        ):
+            try:
+                email_delivery = process_email_outbox(
+                    config, client=s3_client, stop_event=shutdown
+                )
+            except Exception:
+                email_delivery = EmailDeliverySummary(
+                    configuration_error=(
+                        "Email delivery encountered an unexpected local error; "
+                        "the notification outbox was preserved."
+                    )
+                )
 
         elapsed_seconds = time.perf_counter() - started_timer
         video_objects = 0 if video_summary is None else video_summary.objects_scanned
@@ -177,6 +196,7 @@ def continuous_index(
             fatal_error=fatal_error,
             case_inbox=case_inbox,
             case_processing=case_processing,
+            email_delivery=email_delivery,
         )
         finished_at = datetime.now(timezone.utc).isoformat()
         _persist_cycle(
