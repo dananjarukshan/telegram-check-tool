@@ -3,16 +3,21 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from io import BytesIO
+from pathlib import Path
+from tempfile import TemporaryDirectory
 
 from app.fingerprint_package import FingerprintPackageError, validate_runtime_compatibility
 from app.fingerprint_test_vector import (
     TEST_VECTOR_CROP_HASHES,
     TEST_VECTOR_HASHES,
     TEST_VECTOR_SHA256,
+    TEST_VECTOR_VIDEO_HASHES,
+    TEST_VECTOR_VIDEO_TIMESTAMPS,
     load_canonical_test_image_bytes,
+    write_canonical_test_video,
 )
 from app.hashing import analyze_image_bytes
+from app.video_processing import analyze_video
 
 
 @dataclass(frozen=True, slots=True)
@@ -45,6 +50,25 @@ def run_fingerprint_self_test(*, check_runtime: bool = True) -> FingerprintSelfT
                 "crop_resistant_phash differs from the shared canonical vector"
             )
         checks.append("crop_resistant_phash")
+        with TemporaryDirectory(prefix="fingerprint-self-test-") as raw:
+            video_path = Path(raw) / "test_video.mp4"
+            write_canonical_test_video(video_path)
+            video = analyze_video(video_path, 0.25)
+        timestamps = [frame.timestamp for frame in video.frames]
+        if timestamps != TEST_VECTOR_VIDEO_TIMESTAMPS:
+            raise AssertionError(
+                "video frame timestamps expected "
+                f"{TEST_VECTOR_VIDEO_TIMESTAMPS}, received {timestamps}"
+            )
+        checks.append("video frame timestamps")
+        frame_hashes = [
+            (frame.phash, frame.dhash, frame.whash) for frame in video.frames
+        ]
+        if frame_hashes != TEST_VECTOR_VIDEO_HASHES:
+            raise AssertionError(
+                "video frame hashes differ from the shared canonical vector"
+            )
+        checks.append("video frame hashes")
     except (Exception, FingerprintPackageError) as exc:
         return FingerprintSelfTestResult(
             passed=False,

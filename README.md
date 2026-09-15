@@ -135,6 +135,13 @@ lengths and lowercase hexadecimal serialization, privacy labels, and ordered
 video-frame structure. Embeddings are optional. Incompatible packages are
 rejected before any production B2 indexing or searching.
 
+The package's human-readable `hash_library_versions.ffmpeg` runtime/build string
+is diagnostic metadata and may differ between generator and checker platforms.
+Such a difference is logged as a warning and does not reject an otherwise
+compatible package. The declared video sampling contract, pinned
+fingerprint-affecting library versions, and canonical image/video self-test
+remain mandatory compatibility gates.
+
 Customer-case results use `EXACT_FILE_MATCH` only for identical image SHA-256
 bytes and `EXACT_VIDEO_MATCH` only for identical video SHA-256 bytes. Perceptual
 image results are `VERY_STRONG_VISUAL_MATCH`, `STRONG_VISUAL_MATCH`,

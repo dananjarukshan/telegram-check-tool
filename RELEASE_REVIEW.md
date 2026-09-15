@@ -88,9 +88,9 @@ The following runtime outputs and environment files are specified in [.gitignore
 ## 3. Test Result
 
 The entire offline test suite was executed:
-- **Total Tests**: 116
-- **Status**: 116 Passed, 0 Failed
-- **Execution Time**: ~46.19 seconds
+- **Total Tests**: 126
+- **Status**: 126 Passed, 0 Failed
+- **Execution Time**: ~51.35 seconds
 
 ---
 
@@ -98,10 +98,11 @@ The entire offline test suite was executed:
 
 Fingerprint compatibility self-test was executed via CLI (`python -m app.main fingerprint-self-test`):
 - **Result**: `FINGERPRINT SELF TEST PASSED`
-- **Checks Completed**: 7/7 vector verification checks
+- **Checks Completed**: 9/9 vector verification checks
 - **Generator Schema Compatibility**: Version `1.2.0`
-- **Normalization Schema**: Version `1.0.0`
-- **Supported Hashes**: 64-bit pHash, dHash, wHash, aHash, sorted multi-resolution crop pHashes (`[8, 12, 16]`).
+- **Normalization Schema**: `exif-transpose-rgb-white-v1`
+- **Supported Hashes**: 64-bit pHash, dHash, wHash, aHash, sorted crop-resistant segment pHashes, and deterministic video-frame pHash/dHash/wHash vectors.
+- **FFmpeg Runtime Policy**: The platform-specific runtime/build description is diagnostic; a mismatch warns but does not override compatible schema, algorithm metadata, pinned libraries, and canonical vectors.
 
 ---
 

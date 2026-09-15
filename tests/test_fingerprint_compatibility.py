@@ -1,14 +1,14 @@
 from __future__ import annotations
 
+from copy import deepcopy
 import hashlib
 import json
+import logging
 import re
 from pathlib import Path
 from unittest.mock import Mock
 
 import imagehash
-import imageio_ffmpeg
-import numpy as np
 import pytest
 from PIL import Image
 
@@ -21,9 +21,12 @@ from app.database import (
     upsert_media_object,
 )
 from app.fingerprint_package import (
+    FingerprintPackageError,
     import_fingerprint_package,
     list_customer_cases,
     set_customer_case_active,
+    validate_fingerprint_package,
+    validate_runtime_compatibility,
 )
 from app.fingerprint_spec import (
     FINGERPRINT_SCHEMA_VERSION,
@@ -37,15 +40,17 @@ from app.fingerprint_test_vector import (
     TEST_VECTOR_CROP_HASHES,
     TEST_VECTOR_HASHES,
     TEST_VECTOR_SHA256,
+    TEST_VECTOR_VIDEO_HASHES,
+    TEST_VECTOR_VIDEO_TIMESTAMPS,
     build_test_image,
     load_canonical_test_image_bytes,
+    write_canonical_test_video,
 )
 from app.hashing import analyze_image, analyze_image_bytes, normalize_pil_image
 from app.video_processing import analyze_video
 from app.package_matcher import match_fingerprint_package
 from app.b2_indexer import index_b2_images
 from app.config import load_config
-from app.fingerprint_package import FingerprintPackageError
 
 
 HEX_16 = re.compile(r"^[0-9a-f]{16}$")
@@ -142,47 +147,17 @@ def test_resize_jpeg_and_crop_candidates_follow_reference_boundaries(tmp_path: P
     ) <= 10
 
 
-def _make_short_video(path: Path) -> None:
-    width, height = 96, 64
-    writer = imageio_ffmpeg.write_frames(
-        str(path),
-        (width, height),
-        fps=8,
-        codec="libx264",
-        pix_fmt_in="rgb24",
-        pix_fmt_out="yuv420p",
-        ffmpeg_log_level="error",
-    )
-    writer.send(None)
-    try:
-        for index in range(8):
-            yy, xx = np.mgrid[0:height, 0:width]
-            frame = np.empty((height, width, 3), dtype=np.uint8)
-            frame[..., 0] = (xx * 3 + index * 29) % 256
-            frame[..., 1] = (yy * 5 + index * 17) % 256
-            frame[..., 2] = ((xx + yy) * 2 + index * 11) % 256
-            frame[8 + index:24 + index, 10 + index * 4:30 + index * 4] = (
-                245, 35, 70,
-            )
-            writer.send(frame.tobytes())
-    finally:
-        writer.close()
-
-
 def test_video_timestamps_and_frame_hashes_match_reference_vector(tmp_path: Path) -> None:
     path = tmp_path / "short.mp4"
-    _make_short_video(path)
+    write_canonical_test_video(path)
     result = analyze_video(path, 0.25)
     assert (result.probe.duration, result.probe.width, result.probe.height, result.probe.fps) == (
         1.0, 96, 64, 8.0,
     )
-    assert [frame.timestamp for frame in result.frames] == [0.0, 0.25, 0.5, 0.75]
-    assert [(frame.phash, frame.dhash, frame.whash) for frame in result.frames] == [
-        ("95204a970f1e9f1f", "fe9ebefefefcfcf8", "00060e3fffff3e00"),
-        ("db346bc2c539b898", "f9f9b9b8f8f9f9f1", "001c1dfffffd0018"),
-        ("e4b16e4ec63131f1", "e7879e94e5e3e7e7", "1073c7ffff003070"),
-        ("f1938c4c39b3b24e", "9e9e8d8d93978f9f", "c3efefef0000c0e3"),
-    ]
+    assert [frame.timestamp for frame in result.frames] == TEST_VECTOR_VIDEO_TIMESTAMPS
+    assert [
+        (frame.phash, frame.dhash, frame.whash) for frame in result.frames
+    ] == TEST_VECTOR_VIDEO_HASHES
 
 
 def _privacy_package() -> dict[str, object]:
@@ -224,6 +199,105 @@ def _privacy_package() -> dict[str, object]:
         "videos": [],
         "errors": [],
     }
+
+
+def test_windows_generator_ffmpeg_build_imports_on_linux_checker(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    package = _privacy_package()
+    package_versions = package["hash_library_versions"]
+    assert isinstance(package_versions, dict)
+    package_versions["ffmpeg"] = "7.1-essentials_build-www.gyan.dev"
+    checker_versions = deepcopy(package_versions)
+    checker_versions["ffmpeg"] = "7.0.2-static"
+    monkeypatch.setattr(
+        "app.fingerprint_package.hash_library_versions",
+        lambda include_embedding=False: checker_versions,
+    )
+    path = tmp_path / "reference_fingerprints.json"
+    path.write_text(json.dumps(package), encoding="utf-8")
+
+    summary = import_fingerprint_package(path, tmp_path / "media_index.db")
+
+    assert summary.images == 2
+    assert summary.case_id == "CASE_001"
+
+
+def test_identical_fingerprint_schema_and_spec_are_accepted() -> None:
+    validate_fingerprint_package(_privacy_package())
+
+
+def test_wrong_fingerprint_schema_version_is_rejected() -> None:
+    package = _privacy_package()
+    package["fingerprint_schema_version"] = "1.1.0"
+
+    with pytest.raises(FingerprintPackageError, match="fingerprint_schema_version"):
+        validate_fingerprint_package(package)
+
+
+def test_wrong_normalization_version_is_rejected() -> None:
+    package = _privacy_package()
+    package["normalization_version"] = "different-normalization-v1"
+
+    with pytest.raises(FingerprintPackageError, match="normalization_version"):
+        validate_fingerprint_package(package)
+
+
+def test_wrong_hash_size_is_rejected() -> None:
+    package = _privacy_package()
+    package["algorithm_metadata"]["phash"]["hash_size"] = 16
+
+    with pytest.raises(FingerprintPackageError, match="algorithm_metadata"):
+        validate_fingerprint_package(package)
+
+
+@pytest.mark.parametrize(
+    ("algorithm", "setting", "incompatible_value"),
+    [
+        ("phash", "highfreq_factor", 8),
+        ("dhash", "algorithm", "ImageHash.dhash_vertical"),
+        ("whash", "mode", "db4"),
+    ],
+)
+def test_wrong_perceptual_hash_settings_are_rejected(
+    algorithm: str, setting: str, incompatible_value: object
+) -> None:
+    package = _privacy_package()
+    package["algorithm_metadata"][algorithm][setting] = incompatible_value
+
+    with pytest.raises(FingerprintPackageError, match="algorithm_metadata"):
+        validate_fingerprint_package(package)
+
+
+def test_incompatible_video_frame_sampling_specification_is_rejected() -> None:
+    package = _privacy_package()
+    package["algorithm_metadata"]["video_frames"]["sampling_filter"] = (
+        "fps=fps=N/M:start_time=0:round=down"
+    )
+
+    with pytest.raises(FingerprintPackageError, match="algorithm_metadata"):
+        validate_fingerprint_package(package)
+
+
+def test_different_ffmpeg_build_string_is_accepted_with_warning(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    package = _privacy_package()
+    package_versions = package["hash_library_versions"]
+    assert isinstance(package_versions, dict)
+    package_versions["ffmpeg"] = "7.1-essentials_build-www.gyan.dev"
+    checker_versions = deepcopy(package_versions)
+    checker_versions["ffmpeg"] = "7.0.2-static"
+    monkeypatch.setattr(
+        "app.fingerprint_package.hash_library_versions",
+        lambda include_embedding=False: checker_versions,
+    )
+    caplog.set_level(logging.WARNING, logger="app.fingerprint_package")
+
+    validate_runtime_compatibility(package)
+
+    assert "Reference package FFmpeg runtime differs" in caplog.text
+    assert "Compatibility accepted" in caplog.text
 
 
 def test_privacy_package_imports_without_embeddings_or_filenames(tmp_path: Path) -> None:

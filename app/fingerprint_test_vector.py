@@ -4,6 +4,8 @@ import hashlib
 import io
 from pathlib import Path
 
+import imageio_ffmpeg
+import numpy as np
 from PIL import Image
 
 
@@ -27,6 +29,13 @@ TEST_VECTOR_CROP_HASHES = [
     "ebb3e240862cbcb6",
     "f10c07499fa47ad3",
     "f2979347c3667007",
+]
+TEST_VECTOR_VIDEO_TIMESTAMPS = [0.0, 0.25, 0.5, 0.75]
+TEST_VECTOR_VIDEO_HASHES = [
+    ("95204a970f1e9f1f", "fe9ebefefefcfcf8", "00060e3fffff3e00"),
+    ("db346bc2c539b898", "f9f9b9b8f8f9f9f1", "001c1dfffffd0018"),
+    ("e4b16e4ec63131f1", "e7879e94e5e3e7e7", "1073c7ffff003070"),
+    ("f1938c4c39b3b24e", "9e9e8d8d93978f9f", "c3efefef0000c0e3"),
 ]
 
 WIDTH = 96
@@ -79,3 +88,34 @@ def build_test_image() -> Image.Image:
                 color = (8, 8, 8)
             pixels[x, y] = color
     return image
+
+
+def write_canonical_test_video(path: str | Path) -> None:
+    """Write the generator's deterministic one-second video compatibility fixture."""
+
+    width, height = 96, 64
+    writer = imageio_ffmpeg.write_frames(
+        str(path),
+        (width, height),
+        fps=8,
+        codec="libx264",
+        pix_fmt_in="rgb24",
+        pix_fmt_out="yuv420p",
+        ffmpeg_log_level="error",
+    )
+    writer.send(None)
+    try:
+        for index in range(8):
+            yy, xx = np.mgrid[0:height, 0:width]
+            frame = np.empty((height, width, 3), dtype=np.uint8)
+            frame[..., 0] = (xx * 3 + index * 29) % 256
+            frame[..., 1] = (yy * 5 + index * 17) % 256
+            frame[..., 2] = ((xx + yy) * 2 + index * 11) % 256
+            frame[8 + index:24 + index, 10 + index * 4:30 + index * 4] = (
+                245,
+                35,
+                70,
+            )
+            writer.send(frame.tobytes())
+    finally:
+        writer.close()

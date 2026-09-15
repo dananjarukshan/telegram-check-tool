@@ -1,6 +1,6 @@
 # Fingerprint Compatibility Audit
 
-Audit date: 2026-09-08  
+Audit date: 2026-09-08; FFmpeg runtime policy revalidated 2026-09-15
 Checker audited: the complete current `telegram-check-tool` working tree, including uncommitted and untracked source  
 Authority audited: the current sibling `../reference-fingerprint-generator` project, version/schema 1.2.0
 
@@ -422,7 +422,12 @@ Pillow 12.3.0, ImageHash 4.3.2, NumPy 2.2.6, SciPy 1.15.3, PyWavelets 1.8.0, ima
 
 CHECKER:
 
-Pins the same fingerprint-affecting versions and optional ONNX Runtime. Runtime/package validation also requires an identical recorded FFmpeg version for imported packages.
+Pins the same fingerprint-affecting versions and optional ONNX Runtime. The
+human-readable FFmpeg runtime/build field remains recorded as diagnostic
+metadata, but literal equality is not required across platforms. A differing
+FFmpeg description produces a warning; the exact declared video algorithm,
+pinned `imageio-ffmpeg` version, and canonical video timestamps/hashes remain
+compatibility gates.
 
 STATUS:
 COMPATIBLE
@@ -472,7 +477,11 @@ The generator offline self-test passed all nine checks during this audit.
 
 CHECKER:
 
-The checker returned the exact same SHA-256, four normal hashes, and all 11 crop hashes for the authoritative file. Its in-memory canonical self-test passed `library versions`, `sha256`, `phash`, `dhash`, `whash`, `ahash`, and `crop_resistant_phash` when executed with the authority project's compatible virtual environment.
+The checker returned the exact same SHA-256, four normal hashes, and all 11 crop
+hashes for the authoritative file. Its canonical self-test passed `library
+versions`, `sha256`, `phash`, `dhash`, `whash`, `ahash`,
+`crop_resistant_phash`, `video frame timestamps`, and `video frame hashes` when
+executed with the authority project's compatible virtual environment.
 
 STATUS:
 COMPATIBLE
